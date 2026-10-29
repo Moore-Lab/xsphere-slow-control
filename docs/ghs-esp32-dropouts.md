@@ -9,20 +9,32 @@ quiet several times a day:
   - 16:48:28 (85 s), 16:58:39 (26 s), 17:16:45 (49 s);
   - 17:53:38 (55 s), 18:01:39 (47 s), 18:56:14 (167 s);
   - 19:39:47 (23 min).
-- 2026-10-29: 00:47 and 01:04.
+- 2026-10-29: gaps behind the aicontrol disarms at 00:47:01, 01:04:46 and
+  03:38:31. The last one began at about 03:37:20 (the rule fires 60-75 s in)
+  and was over by 03:41, about 3.5 min.
 - Gaps of 9-36 s have come several times per 15 min since at least 10-22.
 
 **Why it matters.** After 60 s without the levels, `interlocks.py` raises
 `level_stale/ballast` and `level_stale/primary_xe`, and aicontrol disarms the
 AI heaters. On 10-28 that happened at 16:49, 18:58 and 19:41. The AI's LN2 loop
-also stops on a stale Setra #4.
+also stops on a stale Setra #4. The DAQ's LN2 thermostat (xsphere-daq
+`runs/tree_thermo.py`) stops on every heater disarm.
 
-**The clue.**
-- Five of the seven 10-28 gaps began within ~20 s of a switching event: XV1,
-  XV3 or a pneumatic valve. About one would be expected by chance.
-- The two longest gaps (167 s, 23 min) had no switching nearby. They point to
-  a second mechanism: the link or the ESP32's network stack getting stuck,
-  which the firmware branch below now recovers from by itself.
+**The clue: at least two mechanisms.**
+- **Switching.** Five of the seven 10-28 gaps began within ~20 s of a
+  switching event: XV1, XV3 or a pneumatic valve. About one would be expected
+  by chance.
+- **No switching.** The 10-29 03:37 gap had nothing before it: every LN2 valve
+  had been closed since 10-28 23:38, and the pneumatics had not moved. The
+  167 s and 23 min gaps of 10-28 had no switching nearby either. So the long
+  gaps look like the link or the ESP32's network stack getting stuck. The
+  firmware branch below now recovers from that by itself.
+- **Switching without a gap.** On 10-29 four switchings followed: XV1 opened
+  at about 03:43:05, XV2 at 03:45:01; XV1 closed at 03:46:42, XV2 at
+  03:47:28. None brought a gap. In xsphere-daq's 2 s
+  `runs/droplet_20261029_2s.csv`, Setra #4 repeated a value for at most 12 s,
+  under the 15 s that counts as stale. So switching does not cause a dropout
+  every time.
 - Earlier in October it went silent on MQTT with its LEDs still on
   (`slowcontrol/tools/serial_capture.py`), so not a power loss. The deployed
   firmware has two ways to stall:
@@ -37,7 +49,7 @@ also stops on a stale Setra #4.
   - the status message says why the board last rebooted, and counts Wi-Fi
     drops and reconnects;
   - reconnects without blocking, with a watchdog;
-  - restarts after 120 s with no link.
+  - restarts after 60 s with no link.
 - `xsphere-slow-control` `claude/level-stale-grace`, on top of
   `claude/ai-control-api`:
   - an optional grace before a level_stale-only interlock disarms the AI
@@ -106,6 +118,20 @@ How it is powered now is not recorded. Suggested:
 - Keep the module's antenna clear of metal and of coil wiring. The new status
   message reports RSSI; better than about -70 dBm leaves margin.
 
+### 1.4 The network: for the gaps with no switching
+
+The cheapest check of all is the router's log (192.168.8.1, the `xbox-radio`
+access point). Look around 10-29 03:37-03:41 and the long 10-28 gaps (18:56,
+19:39) for the station 192.168.8.204 leaving and rejoining:
+- the AP deauthenticating it (and why);
+- it leaving on its own;
+- a DHCP lease renewal failing.
+
+A weak or crowded 2.4 GHz link makes every disturbance worse. The new status
+message's RSSI and `wifi_reason` answer that from the ESP32's side. If the AP
+drops it, a fixed DHCP lease and a quieter channel are the cheap fixes. An
+ESP32 module with an external antenna is the next step.
+
 ---
 
 ## 2. Telling them apart
@@ -126,7 +152,7 @@ that it arrives (`ghs_esp32_alive`). So log it, or add a Telegraf input.
 | `uptime_s` restarted, `reset_reason` `BROWNOUT` | supply sag: 1.2, then 1.1 |
 | `uptime_s` restarted, `POWERON`, mains was fine | EN-pin glitch or a power cut: 1.2, 1.1 |
 | `TASK_WDT`, or `SW` with `restart_cause` `adc_stuck` | loop hung or I2C upset: 1.1, 1.3 |
-| `SW` with `restart_cause` `link_down` | link stuck for 120 s: the second mechanism (Wi-Fi, AP, stack) |
+| `SW` with `restart_cause` `link_down` | link stuck for 60 s: the no-switching mechanism (1.4) |
 | `uptime_s` kept counting, `wifi_drops` up, `wifi_reason` 200 | lost the AP's beacons: RF noise (1.1, 1.3), RSSI, or the AP |
 | `wifi_reason` 2, 4 or 15 | the AP dropped the station (auth expired, inactivity, handshake) |
 | `mqtt_connects` up, `wifi_drops` not | TCP or broker side, not the cart |
