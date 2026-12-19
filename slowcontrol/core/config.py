@@ -25,6 +25,9 @@ class MqttConfig:
     port: int = 1883
     client_id: str = "xsphere-slowcontrol"
     keepalive: int = 60
+    # paho's reconnect backoff: 1 s, doubling, capped at this.  Also how long
+    # the service can take to notice the broker is back after an outage.
+    reconnect_max_s: int = 30
 
 
 @dataclass
@@ -273,10 +276,17 @@ class ServiceConfig:
     labjack: Optional[dict] = None
     heartbeat_interval: float = 10.0    # seconds between heartbeat publishes
     # Self-watchdog: if the MQTT client hasn't successfully published in this
-    # many seconds, the service exits non-zero so systemd restarts it with a
-    # fresh paho client. 0 disables. Failure mode this guards against: paho
-    # stuck post-network-blip, publishes returning rc=15 (queue full).
+    # many seconds, the service probes the broker.  Broker away → it stays up
+    # (hardware polling and the PV interlock carry on).  Broker answering for
+    # watchdog_broker_grace_s while the client still can't publish → the
+    # service exits non-zero so systemd restarts it with a fresh paho client.
+    # 0 disables. Failure mode this guards against: paho stuck
+    # post-network-blip, publishes returning rc=15 (queue full).
+    # See core/mqtt_watchdog.py.
     watchdog_timeout_s: float = 60.0
+    # Must exceed mqtt.reconnect_max_s + heartbeat_interval, so paho gets a
+    # full backoff period to reconnect by itself once the broker is back.
+    watchdog_broker_grace_s: float = 60.0
     # Per-driver poll-thread watchdog. A driver whose thread is alive but
     # hasn't completed a poll() in this many seconds is treated as stuck;
     # the service exits so systemd restarts every thread cleanly. 0 disables.
@@ -307,6 +317,7 @@ def load(path: str = "config.yaml") -> ServiceConfig:
             port=m.get("port", cfg.mqtt.port),
             client_id=m.get("client_id", cfg.mqtt.client_id),
             keepalive=m.get("keepalive", cfg.mqtt.keepalive),
+            reconnect_max_s=int(m.get("reconnect_max_s", cfg.mqtt.reconnect_max_s)),
         )
 
     if "influx" in raw:
@@ -428,6 +439,7 @@ def load(path: str = "config.yaml") -> ServiceConfig:
 
     cfg.heartbeat_interval = raw.get("heartbeat_interval", cfg.heartbeat_interval)
     cfg.watchdog_timeout_s = float(raw.get("watchdog_timeout_s", cfg.watchdog_timeout_s))
+    cfg.watchdog_broker_grace_s = float(raw.get("watchdog_broker_grace_s", cfg.watchdog_broker_grace_s))
     cfg.driver_poll_watchdog_s = float(raw.get("driver_poll_watchdog_s", cfg.driver_poll_watchdog_s))
     cfg.log_level = raw.get("log_level", cfg.log_level)
 

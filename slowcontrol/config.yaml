@@ -6,6 +6,9 @@ mqtt:
   port: 1883
   client_id: xsphere-slowcontrol
   keepalive: 60
+  # paho reconnect backoff cap (s): 1, 2, 4 … up to this while the broker is
+  # away; the service itself stays up (see watchdog_timeout_s below).
+  reconnect_max_s: 30
 
 # Direct InfluxDB writes are disabled by default — Telegraf handles ingestion.
 influx:
@@ -235,10 +238,16 @@ labjack:
 
 heartbeat_interval: 10.0    # seconds between heartbeat MQTT publishes
 # Layer 1 — MQTT self-watchdog: if the MQTT client hasn't successfully
-# published in this many seconds (typically because paho is stuck queue-full
-# after a network blip), the service exits non-zero so systemd restarts us
-# with a fresh paho client. Set to 0 to disable.
+# published in this many seconds, the service asks the broker directly (a
+# separate connection).  If the broker doesn't answer — it is away, e.g. the
+# Sunday 02:00 IOTstack backup — the service stays up: hardware polling and the
+# PV interlock carry on, and paho reconnects by itself.  If the broker has
+# answered for watchdog_broker_grace_s and this client still can't publish
+# (paho stuck queue-full after a network blip, 2026-06-07), the service exits
+# non-zero so systemd restarts us with a fresh paho client. 0 disables.
+# See core/mqtt_watchdog.py.
 watchdog_timeout_s: 60.0
+watchdog_broker_grace_s: 60.0   # > mqtt.reconnect_max_s + heartbeat_interval
 # Layer 1.5 — per-driver poll-thread watchdog: a driver whose thread is alive
 # but hasn't completed a poll() in this many seconds (typical cause: blocked
 # Modbus call post-power-outage) is treated as stuck. Other threads' heart-

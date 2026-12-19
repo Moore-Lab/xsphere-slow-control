@@ -6,7 +6,10 @@ loop, and handles clean shutdown on SIGTERM / SIGINT.
 
 Startup order
 ─────────────
-  1. MQTT connect
+  1. MQTT connect — never fatal: if the broker is away, paho keeps retrying
+     in the background (backoff up to mqtt.reconnect_max_s) and everything
+     below starts anyway; subscriptions are sent and held publishes flushed
+     when it connects (core/mqtt.py)
   2. Drivers start (PlcDriver polls Modbus registers and publishes sensor data;
      NgeDriver looks after the heater supply; TurbovacDriver reads the turbo
      pumps; LevelProbeDriver reads the cryostat LN level probe's USB serial)
@@ -20,7 +23,9 @@ Startup order
      d. TrackerController    — keeps one state tied to another (+ offset)
      e. SequencerController  — runs an ordered program of write/track actions
         (also subsumes the old GradientScannerPlugin via its Sweep item type)
-  5. Heartbeat loop (blocks until SIGTERM / SIGINT)
+  5. Heartbeat loop (blocks until SIGTERM / SIGINT), with the watchdogs:
+     MQTT (core/mqtt_watchdog.py — exits only for a wedged client, not for an
+     absent broker) and per-driver poll liveness
   6. Shutdown in reverse order
 """
 
@@ -35,6 +40,7 @@ from typing import List
 
 from slowcontrol.core.config import ServiceConfig
 from slowcontrol.core.mqtt import MqttClient, status_topic
+from slowcontrol.core.mqtt_watchdog import WEDGED, MqttWatchdog
 from slowcontrol.controllers.autovalve import AutovalveController
 from slowcontrol.controllers.base import Controller
 from slowcontrol.controllers.calibration import CalibrationController
@@ -69,6 +75,7 @@ class SlowControlService:
             port=config.mqtt.port,
             client_id=config.mqtt.client_id,
             keepalive=config.mqtt.keepalive,
+            reconnect_max_s=config.mqtt.reconnect_max_s,
         )
         self._drivers: List[SensorDriver] = []
         self._controllers: List[Controller] = []
@@ -87,6 +94,8 @@ class SlowControlService:
 
         log.info("xsphere slow control service starting")
 
+        # Returns once the broker has answered or the first attempt failed;
+        # it does not raise for an absent broker (see core/mqtt.py).
         self._mqtt.connect()
 
         # ── Drivers ───────────────────────────────────────────────────
@@ -165,8 +174,17 @@ class SlowControlService:
 
     def _heartbeat_loop(self) -> None:
         interval = self._config.heartbeat_interval
-        watchdog_timeout = self._config.watchdog_timeout_s
         driver_watchdog_s = self._config.driver_poll_watchdog_s
+        grace = self._config.watchdog_broker_grace_s
+        if grace < self._config.mqtt.reconnect_max_s + interval:
+            log.warning("watchdog_broker_grace_s (%.0f s) is shorter than "
+                        "mqtt.reconnect_max_s + heartbeat_interval (%.0f s): "
+                        "after a broker outage the service may restart before "
+                        "paho has had its chance to reconnect",
+                        grace, self._config.mqtt.reconnect_max_s + interval)
+        mqtt_watchdog = MqttWatchdog(self._mqtt,
+                                     timeout_s=self._config.watchdog_timeout_s,
+                                     grace_s=grace)
         while not self._stop_event.is_set():
             uptime = int(time.monotonic() - self._start_time)
             self._mqtt.publish_status(
@@ -176,16 +194,13 @@ class SlowControlService:
             )
 
             # Layer 1 — MQTT self-watchdog: if no publish has returned
-            # MQTT_ERR_SUCCESS in watchdog_timeout_s, paho is stuck
-            # (queue-full rc=15 after a network blip — observed post power
-            # outage 2026-06-07). Exit so systemd restarts with a fresh
-            # paho client.
-            since_ok = self._mqtt.seconds_since_publish_ok()
-            if watchdog_timeout > 0 and since_ok > watchdog_timeout:
-                log.error("MQTT watchdog tripped: no successful publish in "
-                          "%.0fs (timeout %.0fs). Exiting so systemd can "
-                          "restart with a fresh client.",
-                          since_ok, watchdog_timeout)
+            # MQTT_ERR_SUCCESS in watchdog_timeout_s, either the broker is
+            # away (stay up: a fresh client could not reach it either) or
+            # paho is stuck with the broker up (queue-full rc=15 after a
+            # network blip — observed post power outage 2026-06-07): exit so
+            # systemd restarts with a fresh paho client.  The watchdog tells
+            # the two apart by probing the broker; see core/mqtt_watchdog.py.
+            if mqtt_watchdog.check() == WEDGED:
                 sys.exit(1)
 
             # Layer 1.5 — per-driver poll-thread liveness: a driver whose
@@ -200,6 +215,9 @@ class SlowControlService:
             # PlcDriver writes safe surrogates on each poll, so a service
             # restart can't release a runaway heater (the interlock trips
             # immediately on startup because no LJ data has arrived yet).
+            # A restart does drop what is only in memory — the PID setpoint
+            # and PV expressions among it — which is why an absent broker no
+            # longer causes one.
             if driver_watchdog_s > 0:
                 for driver in self._drivers:
                     if not driver.is_polling:
