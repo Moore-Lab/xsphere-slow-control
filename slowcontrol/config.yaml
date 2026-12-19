@@ -9,6 +9,12 @@ mqtt:
   # paho reconnect backoff cap (s): 1, 2, 4 … up to this while the broker is
   # away; the service itself stays up (see watchdog_timeout_s below).
   reconnect_max_s: 30
+  # While the broker is away, this process's own publishes still reach its
+  # own subscribers: the LabJack RTDs reach the PV interlock (so it doesn't
+  # trip on "stale" data and the heaters keep their setpoints), the level probe
+  # reaches DF333, controller commands reach the PLC driver.  false = those
+  # paths go dead with the broker, as before.
+  local_loopback: true
 
 # Direct InfluxDB writes are disabled by default — Telegraf handles ingestion.
 influx:

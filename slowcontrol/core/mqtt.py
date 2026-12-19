@@ -13,16 +13,32 @@ never raises for a missing broker:
     retrying with backoff (1 s doubling up to reconnect_max_s) for as long as
     it takes, and returns.
   * subscribe() records the subscription; it is (re)sent on every connect.
-  * publish() while disconnected does not hand anything to paho, whose queue
-    would otherwise grow by every QoS-1 message (~30 a second here) and replay
-    them all, stale, on reconnect.  Instead:
+  * publish() while disconnected delivers the message to this process's own
+    matching subscribers (the "local loopback", below), and does not hand it
+    to paho, whose queue would otherwise grow by every QoS-1 message (~30 a
+    second here) and replay them all, stale, on reconnect.  For the broker:
       - a retained message is held, newest per topic, and published once when
         the connection is back, so the broker's retained state catches up;
       - a reading on xsphere/sensors/... is dropped: it is stale by the time
         anyone could read it, and a late copy would be logged by Telegraf, and
         taken by this service's own PV interlock, as fresh;
-      - anything else (a command, an event) is held in order, up to held_max,
-        and published in that order when the connection is back.
+      - a command or event that a subscriber in this process has already
+        taken is not sent again (the broker would echo it back and it would be
+        acted on twice); one nobody here listens to is held in order, up to
+        held_max, and published in that order when the connection is back.
+
+Local loopback.  Every in-process path normally runs through the broker: the
+LabJack controller publishes the cube RTDs and PlcDriver's PV interlock
+subscribes to them; the level-probe driver publishes the LN level that
+PlcDriver writes to DF333; controllers publish commands that PlcDriver acts
+on.  Without the broker those paths would go dead and, e.g., the PV interlock
+would trip on "stale" RTDs although the LabJack and the service are both fine.
+So while disconnected, publish() queues each message for this process's own
+subscribers and a dispatcher thread delivers it, decoded exactly as a message
+from the broker would be.  While connected nothing changes: everything goes
+through the broker, as before.  Callbacks still never run concurrently — local
+and broker deliveries share one dispatch lock — and on reconnect anything
+still queued locally is delivered before the first message from the broker.
 """
 
 from __future__ import annotations
@@ -49,6 +65,10 @@ SENSOR_PREFIX = f"{TOPIC_PREFIX}/sensors/"
 # log one line per publish — ~2000 a minute.
 PUBLISH_FAIL_LOG_EVERY_S = 60.0
 
+# At most this many messages wait for this process's own subscribers while the
+# broker is away (oldest dropped first); a stuck callback cannot eat memory.
+LOCAL_QUEUE_MAX = 10000
+
 
 def sensor_topic(*parts: str) -> str:
     return f"{TOPIC_PREFIX}/sensors/" + "/".join(parts)
@@ -69,13 +89,15 @@ class MqttClient:
                  client_id: str = "xsphere-slowcontrol",
                  keepalive: int = 60,
                  reconnect_max_s: int = 30,
-                 held_max: int = 500):
+                 held_max: int = 500,
+                 local_loopback: bool = True):
         self._host = host
         self._port = port
         self._client_id = client_id
         self._keepalive = keepalive
         self._reconnect_max_s = int(reconnect_max_s)
         self._held_max = int(held_max)
+        self._local_loopback = bool(local_loopback)
         # Guards the subscription table, the connected flag and the held
         # messages, and is held around every paho publish / subscribe, so
         # "am I connected?" and "send or hold" are one step.
@@ -105,7 +127,17 @@ class MqttClient:
             collections.OrderedDict()
         self._held_other: Deque[Tuple[str, Any, int]] = collections.deque()
         self._outage = {"dropped_sensor": 0, "retained": 0, "held": 0,
-                        "overflow": 0}
+                        "overflow": 0, "local": 0, "consumed_locally": 0,
+                        "local_dropped": 0}
+        # Local loopback (see the module docstring): messages published while
+        # disconnected, for this process's own subscribers, as (topic, raw
+        # payload), in order.  Guarded by _lock; drained under _dispatch_lock,
+        # which every callback invocation (local or from paho) holds.
+        self._local: Deque[Tuple[str, Any]] = collections.deque()
+        self._local_wake = threading.Event()
+        self._dispatch_lock = threading.Lock()
+        self._local_thread: Optional[threading.Thread] = None
+        self._local_stop = False
         # rc -> [last time logged, failures since]
         self._fail_log: Dict[int, List[float]] = {}
 
@@ -139,6 +171,11 @@ class MqttClient:
         after it reach the broker before the first command is published.
         """
         log.info("Connecting to MQTT broker at %s:%d", self._host, self._port)
+        if self._local_thread is None:
+            self._local_stop = False
+            self._local_thread = threading.Thread(
+                target=self._local_loop, name="mqtt-local-loopback", daemon=True)
+            self._local_thread.start()
         self._first_attempt_done.clear()
         self._client.connect_async(self._host, self._port, self._keepalive)
         self._client.loop_start()
@@ -156,6 +193,11 @@ class MqttClient:
             self._connected.clear()
         self._client.loop_stop()
         self._client.disconnect()
+        self._local_stop = True
+        self._local_wake.set()
+        if self._local_thread is not None:
+            self._local_thread.join(timeout=5)
+            self._local_thread = None
         log.info("Disconnected from MQTT broker")
 
     def is_connected(self) -> bool:
@@ -216,7 +258,10 @@ class MqttClient:
             payload = json.dumps(payload)
         with self._lock:
             if not self._connected.is_set():
-                self._hold_locked(topic, payload, qos, retain)
+                local = self._loop_back_locked(topic, payload)
+                self._hold_locked(topic, payload, qos, retain, local)
+                if local:
+                    self._local_wake.set()
                 return
             result = self._client.publish(topic, payload, qos=qos,
                                           retain=retain)
@@ -242,14 +287,34 @@ class MqttClient:
                        retain: bool = True) -> None:
         self.publish(status_topic(*path_parts), payload, retain=retain)
 
+    def _loop_back_locked(self, topic: str, payload: Any) -> bool:
+        """Queue a message published while disconnected for this process's
+        own subscribers.  True if any subscription matches it."""
+        if not self._local_loopback:
+            return False
+        if not any(mqtt.topic_matches_sub(p, topic) for p in self._subscriptions):
+            return False
+        if len(self._local) >= LOCAL_QUEUE_MAX:
+            self._local.popleft()
+            self._outage["local_dropped"] += 1
+            if self._outage["local_dropped"] == 1:
+                log.warning("MQTT local loopback: %d messages waiting for this "
+                            "process's subscribers — dropping the oldest",
+                            LOCAL_QUEUE_MAX)
+        self._local.append((topic, payload))
+        self._outage["local"] += 1
+        return True
+
     def _hold_locked(self, topic: str, payload: Any, qos: int,
-                     retain: bool) -> None:
+                     retain: bool, delivered_locally: bool = False) -> None:
         if retain:
             self._held_retained.pop(topic, None)
             self._held_retained[topic] = (payload, qos)
             self._outage["retained"] += 1
         elif topic.startswith(SENSOR_PREFIX):
             self._outage["dropped_sensor"] += 1
+        elif delivered_locally:
+            self._outage["consumed_locally"] += 1
         else:
             if len(self._held_other) >= self._held_max:
                 dropped = self._held_other.popleft()
@@ -347,14 +412,23 @@ class MqttClient:
             else:
                 log.info("MQTT connected again after %.0f s", down_s)
             if any(outage.values()) or failed:
-                log.info("MQTT: while away — %d retained updates to %d topics "
-                         "(the newest of each sent now), %d commands / events "
-                         "(%d of them dropped as overflow, the rest sent now in "
-                         "order), %d sensor readings dropped%s.",
+                log.info("MQTT: while away — %d messages went straight to "
+                         "subscribers in this process (%d lost to a full "
+                         "queue); for the broker, %d retained updates to %d "
+                         "topics (the newest of each sent now), %d commands / "
+                         "events nobody here took (%d dropped as overflow, the "
+                         "rest sent now in order), %d taken here and not "
+                         "re-sent, %d sensor readings dropped%s.",
+                         outage["local"], outage["local_dropped"],
                          outage["retained"], n_retained, outage["held"],
-                         outage["overflow"], outage["dropped_sensor"],
+                         outage["overflow"], outage["consumed_locally"],
+                         outage["dropped_sensor"],
                          f"; {failed} of the {sent + failed} sends failed"
                          if failed else "")
+            # Whatever is still queued for local subscribers goes before the
+            # first message from the broker (paho delivers none until this
+            # callback returns).
+            self._drain_local()
         except Exception:
             log.exception("Error in MQTT on_connect")
         finally:
@@ -365,11 +439,17 @@ class MqttClient:
         self._first_attempt_done.set()
 
     def _on_message(self, client, userdata, msg):
-        topic = msg.topic
+        with self._dispatch_lock:
+            self._dispatch(msg.topic, msg.payload)
+
+    def _dispatch(self, topic: str, raw: Any) -> None:
+        """Decode a payload and hand it to every matching callback.  The
+        caller holds _dispatch_lock, so callbacks never run concurrently."""
+        data = _payload_bytes(raw)
         try:
-            payload = json.loads(msg.payload.decode())
+            payload = json.loads(data.decode())
         except (json.JSONDecodeError, UnicodeDecodeError):
-            payload = msg.payload.decode(errors="replace")
+            payload = data.decode(errors="replace")
 
         # Match against subscriptions (including wildcards via paho)
         with self._lock:
@@ -384,6 +464,25 @@ class MqttClient:
                 cb(topic, payload)
             except Exception:
                 log.exception("Error in MQTT callback for %s", topic)
+
+    def _drain_local(self) -> None:
+        """Deliver every queued local-loopback message, in order."""
+        with self._dispatch_lock:
+            while True:
+                with self._lock:
+                    if not self._local:
+                        return
+                    topic, raw = self._local.popleft()
+                self._dispatch(topic, raw)
+
+    def _local_loop(self) -> None:
+        while not self._local_stop:
+            self._local_wake.wait(1.0)
+            self._local_wake.clear()
+            try:
+                self._drain_local()
+            except Exception:
+                log.exception("MQTT local loopback: dispatch failed")
 
     def _on_disconnect(self, client, userdata, rc, properties=None, reason_code=None):
         # paho-mqtt v5 / callback-API v2 may pass None for `rc` and put the
@@ -407,8 +506,22 @@ class MqttClient:
 
 
 # ----------------------------------------------------------------------
-# Wire helpers for probe_broker()
+# Wire helpers
 # ----------------------------------------------------------------------
+
+def _payload_bytes(raw: Any) -> bytes:
+    """A payload as paho puts it on the wire (its _encode_payload), so a
+    locally looped-back message decodes exactly like one from the broker."""
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw)
+    if raw is None:
+        return b""
+    if isinstance(raw, str):
+        return raw.encode("utf-8")
+    if isinstance(raw, (int, float)):
+        return str(raw).encode("ascii")
+    raise TypeError(f"payload must be a string, bytearray, int, float or None, not {type(raw)}")
+
 
 def _mqtt_str(b: bytes) -> bytes:
     return struct.pack("!H", len(b)) + b

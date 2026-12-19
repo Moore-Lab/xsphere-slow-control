@@ -76,6 +76,7 @@ class SlowControlService:
             client_id=config.mqtt.client_id,
             keepalive=config.mqtt.keepalive,
             reconnect_max_s=config.mqtt.reconnect_max_s,
+            local_loopback=config.mqtt.local_loopback,
         )
         self._drivers: List[SensorDriver] = []
         self._controllers: List[Controller] = []

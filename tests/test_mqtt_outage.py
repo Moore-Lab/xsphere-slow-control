@@ -25,6 +25,7 @@ from slowcontrol.core.mqtt import MqttClient
 STATUS = "xsphere/status/test/thing"
 SENSOR = "xsphere/sensors/test/reading"
 COMMAND = "xsphere/commands/test/go"
+OTHER = "xsphere/commands/elsewhere/go"
 
 
 def wait_for(cond, timeout=8.0, step=0.02):
@@ -100,27 +101,38 @@ def test_startup_without_a_broker_carries_on_and_catches_up(broker, make_client)
     assert time.monotonic() - t0 < 3.0   # the refusal ends the wait early
     assert not c.is_connected()
 
-    c.subscribe("xsphere/commands/test/+", lambda t, p: got.append((t, p)))
-    c.publish_sensor("test", "reading", payload={"value": 1})      # dropped
-    c.publish_status("test", "thing", payload={"n": 1})            # kept…
-    c.publish_status("test", "thing", payload={"n": 2})            # …newest only
-    c.publish(COMMAND, {"go": 1})                                  # held, in order
-    c.publish(COMMAND, {"go": 2})
+    for pattern in ("xsphere/commands/test/+", SENSOR, STATUS):
+        c.subscribe(pattern, lambda t, p: got.append((t, p)))
+    c.publish_sensor("test", "reading", payload={"value": 1})      # here only
+    c.publish_status("test", "thing", payload={"n": 1})            # here, and…
+    c.publish_status("test", "thing", payload={"n": 2})            # …newest to the broker
+    c.publish(COMMAND, {"go": 1})                                  # taken here
+    c.publish(OTHER, {"o": 1})                                     # nobody here: held
+    c.publish(OTHER, {"o": 2})
+    # Local loopback: this process's own subscribers get everything, in order.
+    assert wait_for(lambda: len(got) == 4)
+    assert got == [(SENSOR, {"value": 1}), (STATUS, {"n": 1}), (STATUS, {"n": 2}),
+                   (COMMAND, {"go": 1})]
     s = c.outage_summary()
     assert (s["dropped_sensor"], s["retained_topics"], s["held_now"]) == (1, 1, 2)
+    assert (s["local"], s["consumed_locally"]) == (4, 1)
     assert c.seconds_disconnected() > 0
 
     broker.port = port
     broker.start()
     assert wait_for(c.is_connected, timeout=5)
-    assert wait_for(lambda: len(got) == 2)
+    assert wait_for(lambda: len(broker.received_on(OTHER)) == 2)
 
     assert (c._client_id, "xsphere/commands/test/+", 1) in broker.subscriptions
     assert [json.loads(p) for p in broker.received_on(STATUS)] == [{"n": 2}]
     assert json.loads(broker.retained[STATUS]) == {"n": 2}
-    assert [json.loads(p) for p in broker.received_on(COMMAND)] == [{"go": 1}, {"go": 2}]
+    assert [json.loads(p) for p in broker.received_on(OTHER)] == [{"o": 1}, {"o": 2}]
+    assert broker.received_on(COMMAND) == []        # acted on here; not twice
     assert broker.received_on(SENSOR) == []
-    assert got == [(COMMAND, {"go": 1}), (COMMAND, {"go": 2})]
+    # The broker echoes the newest retained status back once: a repeat of
+    # what was already delivered here, nothing older.
+    assert wait_for(lambda: len(got) == 5)
+    assert got[4] == (STATUS, {"n": 2})
     assert c.seconds_disconnected() == 0
     assert c.seconds_since_publish_ok() < 2
     assert c.outage_summary()["retained_topics"] == 0
@@ -133,12 +145,14 @@ def test_startup_without_a_broker_carries_on_and_catches_up(broker, make_client)
 def test_an_outage_mid_run_holds_and_flushes_without_replaying_readings(broker, make_client):
     broker.start()
     c = make_client(broker.port)
-    got = []
+    got, readings = [], []
     c.subscribe("xsphere/commands/test/+", lambda t, p: got.append(p))
+    c.subscribe(SENSOR, lambda t, p: readings.append(p["value"]))
     c.connect(wait_timeout=5.0)
     assert c.is_connected()
     c.publish_sensor("test", "reading", payload={"value": 0})
     assert wait_for(lambda: len(broker.received_on(SENSOR)) == 1)
+    assert wait_for(lambda: readings == [0])         # via the broker
 
     broker.stop()                                   # Mosquitto goes down
     assert wait_for(lambda: not c.is_connected())
@@ -148,18 +162,80 @@ def test_an_outage_mid_run_holds_and_flushes_without_replaying_readings(broker, 
         c.publish_status("test", "thing", payload={"n": i})
     c.publish(COMMAND, {"go": "late"})
     assert c._client._out_messages == {} or len(c._client._out_messages) < 5
+    # Still flowing inside the process, in order, without the broker.
+    assert wait_for(lambda: len(readings) == 2000)
+    assert readings == list(range(2000))
+    assert wait_for(lambda: got == [{"go": "late"}])
 
     broker.start()                                  # … and comes back
     assert wait_for(c.is_connected, timeout=5)
-    assert wait_for(lambda: got == [{"go": "late"}])
     # Re-subscribed with the qos it was asked for (paho's default would be 0).
     assert sum(1 for s in broker.subscriptions
                if s == (c._client_id, "xsphere/commands/test/+", 1)) == 2
-    assert [json.loads(p) for p in broker.received_on(STATUS)] == [{"n": 2}]
+    assert wait_for(lambda: [json.loads(p) for p in broker.received_on(STATUS)] == [{"n": 2}])
     assert [json.loads(p) for p in broker.received_on(SENSOR)] == [{"value": 0}]
+    assert broker.received_on(COMMAND) == []        # taken here during the outage
+    time.sleep(0.3)
+    assert got == [{"go": "late"}]                  # and not a second time
 
     c.publish_sensor("test", "reading", payload={"value": "fresh"})
     assert wait_for(lambda: len(broker.received_on(SENSOR)) == 2)
+    assert wait_for(lambda: readings[-1] == "fresh")
+    assert len(readings) == 2001                    # once, via the broker
+
+
+def test_loopback_payloads_decode_like_broker_ones(broker, make_client):
+    port = _free_port()
+    c = make_client(port)
+    got = []
+    c.subscribe("xsphere/test/#", lambda t, p: got.append((t, p)))
+    c.connect(wait_timeout=3.0)
+    sent = [("xsphere/test/a", {"a": [1, 2.5, None, "x"]}), ("xsphere/test/b", ""),
+            ("xsphere/test/c", 5), ("xsphere/test/d", "text"), ("xsphere/test/e", [1, 2])]
+    for t, p in sent:
+        c.publish(t, p)                             # local loopback
+    assert wait_for(lambda: len(got) == len(sent))
+    local = list(got)
+    got.clear()
+    broker.port = port
+    broker.start()
+    assert wait_for(c.is_connected, timeout=5)
+    for t, p in sent:
+        c.publish(t, p)                             # through the broker
+    assert wait_for(lambda: len(got) == len(sent))
+    assert got == local
+    assert local[0][1] == {"a": [1, 2.5, None, "x"]} and local[1][1] == "" and local[2][1] == 5
+
+
+def test_callbacks_never_overlap_and_local_goes_first(broker, make_client):
+    """A slow callback: messages looped back during the outage and the first
+    ones from the broker after it are delivered one at a time, in order."""
+    port = _free_port()
+    c = make_client(port)
+    other = make_client(port)
+    busy, overlaps, seen = [False], [0], []
+
+    def slow(topic, payload):
+        if busy[0]:
+            overlaps[0] += 1
+        busy[0] = True
+        time.sleep(0.02)
+        seen.append(payload["k"])
+        busy[0] = False
+
+    c.subscribe("xsphere/test/slow", slow)
+    c.connect(wait_timeout=3.0)
+    other.connect(wait_timeout=3.0)
+    for i in range(40):
+        c.publish("xsphere/test/slow", {"k": f"local{i}"})
+    broker.port = port
+    broker.start()
+    assert wait_for(lambda: c.is_connected() and other.is_connected(), timeout=5)
+    for i in range(5):
+        other.publish("xsphere/test/slow", {"k": f"broker{i}"})
+    assert wait_for(lambda: len(seen) == 45, timeout=10)
+    assert overlaps[0] == 0
+    assert seen == [f"local{i}" for i in range(40)] + [f"broker{i}" for i in range(5)]
 
 
 def test_held_commands_are_capped_oldest_first(broker, make_client):
@@ -343,3 +419,14 @@ def test_watchdog_on_a_real_client_outage_then_a_wedge(broker, make_client):
         assert verdict == wd.WEDGED
     finally:
         c._client.publish = real_publish
+
+
+def test_loopback_can_be_switched_off(broker, make_client):
+    port = _free_port()
+    c = make_client(port, local_loopback=False)
+    got = []
+    c.subscribe(SENSOR, lambda t, p: got.append(p))
+    c.connect(wait_timeout=3.0)
+    c.publish_sensor("test", "reading", payload={"value": 1})
+    time.sleep(0.3)
+    assert got == [] and c.outage_summary()["local"] == 0

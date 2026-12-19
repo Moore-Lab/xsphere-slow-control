@@ -28,6 +28,10 @@ class MqttConfig:
     # paho's reconnect backoff: 1 s, doubling, capped at this.  Also how long
     # the service can take to notice the broker is back after an outage.
     reconnect_max_s: int = 30
+    # While the broker is away, deliver this process's own publishes to its
+    # own subscribers (LabJack → PV interlock, level probe → DF333, commands
+    # from the controllers).  See core/mqtt.py.
+    local_loopback: bool = True
 
 
 @dataclass
@@ -318,6 +322,7 @@ def load(path: str = "config.yaml") -> ServiceConfig:
             client_id=m.get("client_id", cfg.mqtt.client_id),
             keepalive=m.get("keepalive", cfg.mqtt.keepalive),
             reconnect_max_s=int(m.get("reconnect_max_s", cfg.mqtt.reconnect_max_s)),
+            local_loopback=bool(m.get("local_loopback", cfg.mqtt.local_loopback)),
         )
 
     if "influx" in raw:

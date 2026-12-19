@@ -5,16 +5,20 @@ End to end, offline: the whole slow-control service through a broker outage.
 
 The real SlowControlService runs in the main thread (it installs signal
 handlers) against a stub broker (tests/mqtt_stub_broker.py) and a fake PLC
-(a register store; pymodbus is stubbed when it is not installed).  A second
-test-only MQTT client plays the LabJack feed and the operator.  Timings are
-shrunk: PV interlock stale after 1 s, MQTT watchdog timeout 1.5 s, grace 2 s.
+(a register store; pymodbus is stubbed when it is not installed).  The
+LabJack cube RTDs are published from inside the process, through the
+service's own MQTT client, as the LabJack controller does on the Pi; a second,
+test-only MQTT client plays the operator.  Timings are shrunk: PV interlock
+stale after 1 s, MQTT watchdog timeout 1.5 s, grace 2 s.
 
 What it pins down:
   * start-up with the broker away no longer raises — the PLC driver polls
-    and the PV interlock holds every zone at SP = 3 K meanwhile;
-  * an outage mid-run (longer than timeout + grace) does not exit;
-  * a client that is wedged with the broker up still exits (SystemExit 1);
-  * what happens to a heater setpoint across the outage (see the test).
+    and, with no setpoint yet, every zone stays at the interlock's SP = 3 K;
+  * an outage mid-run (longer than timeout + grace) does not exit, and the
+    in-process LabJack → PV interlock path keeps working through it (local
+    loopback), so the heater keeps its setpoint;
+  * the readings published during the outage are not replayed to the broker;
+  * a client that is wedged with the broker up still exits (SystemExit 1).
 """
 
 import json
@@ -125,34 +129,41 @@ def wait_for(cond, timeout=10.0, step=0.05):
     return cond()
 
 
-class Feeder:
-    """The LabJack (cube RTDs 1-3, about 165 K) and an operator, on their own
-    test-only client.  Publishes only while the broker is up."""
+LJ_TOPIC = "xsphere/sensors/temperature/labjack/rtd/{}"
 
-    def __init__(self, port):
-        self.c = paho.Client(paho.CallbackAPIVersion.VERSION2,
-                             client_id=f"xsphere-test-feeder-{uuid.uuid4().hex[:6]}")
-        self.c.reconnect_delay_set(1, 1)
-        self.c.connect_async("127.0.0.1", port, 10)
-        self.c.loop_start()
-        self.feeding = threading.Event()
+
+class InProcessLabJack:
+    """Cube RTDs 1-3 at about 165 K, published every 0.2 s through the
+    service's own MqttClient — the LabJack controller's path on the Pi."""
+
+    def __init__(self, mqtt):
+        self.mqtt = mqtt
         self.stop = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
         while not self.stop.wait(0.2):
-            if self.feeding.is_set() and self.c.is_connected():
-                for ch in (1, 2, 3):
-                    self.c.publish(f"xsphere/sensors/temperature/labjack/rtd/{ch}",
-                                   json.dumps({"value_c": 165.0 - K0,
-                                               "value_k": 165.0}), qos=0)
+            for ch in (1, 2, 3):
+                self.mqtt.publish_sensor("temperature", "labjack", "rtd", str(ch),
+                                         payload={"value_c": 165.0 - K0,
+                                                  "value_k": 165.0})
+
+
+class Operator:
+    """The Control page / aicontrol: its own test-only client."""
+
+    def __init__(self, port):
+        self.c = paho.Client(paho.CallbackAPIVersion.VERSION2,
+                             client_id=f"xsphere-test-operator-{uuid.uuid4().hex[:6]}")
+        self.c.reconnect_delay_set(1, 1)
+        self.c.connect_async("127.0.0.1", port, 10)
+        self.c.loop_start()
 
     def send(self, topic, payload):
         assert wait_for(self.c.is_connected)
         self.c.publish(topic, json.dumps(payload), qos=1).wait_for_publish(5)
 
     def close(self):
-        self.stop.set()
         self.c.loop_stop()
         self.c.disconnect()
 
@@ -219,56 +230,67 @@ def test_the_service_rides_out_a_broker_outage(rig):
     plc, broker, svc = rig.plc, rig.broker, rig.svc
     seen = {}
 
+    def tripped():
+        return svc._drivers[0]._interlock_tripped_was
+
+    def sp_k(zone):
+        return plc.sp_c(zone) + K0
+
     def scenario():
-        # ── Start-up with no broker: up, polling, interlock holding 3 K ──
+        # ── Start-up with no broker ────────────────────────────────────
         assert wait_for(lambda: svc._drivers and svc._drivers[0].is_polling)
-        assert wait_for(lambda: all(abs(plc.sp_c(z) - SP_SAFE_C) < 1e-3
-                                    for z in ("top", "bottom", "nozzle")))
-        time.sleep(4.0)                             # > timeout 1.5 + grace 2
-        assert not svc._mqtt.is_connected()
-
-        # ── Broker up; LabJack feed and a setpoint ─────────────────────
-        broker.port = rig.port
-        broker.start()
-        assert wait_for(svc._mqtt.is_connected)
-        feeder = Feeder(rig.port)
+        lj = InProcessLabJack(svc._mqtt)
         try:
-            feeder.feeding.set()
-            feeder.send("xsphere/commands/pid/top/pv_expr", {"expr": "rtd3"})
-            feeder.send("xsphere/commands/pid/top/setpoint", {"value_k": 170.0})
-            # (main writes a setpoint at once even while tripped; the next
-            # poll puts 3 K back until the LabJack feed clears the trip.)
-            assert wait_for(lambda: svc._drivers[0]._interlock_tripped_was is False
-                            and abs(plc.sp_c("top") - (170.0 - K0)) < 1e-3)
+            # The LabJack readings reach the PV interlock without a broker;
+            # with no setpoint yet every zone stays at the first poll's 3 K.
+            assert wait_for(lambda: not tripped())
+            assert all(abs(sp_k(z) - 3.0) < 1e-3 for z in ("top", "bottom", "nozzle"))
+            time.sleep(4.0)                         # > timeout 1.5 + grace 2
+            assert not svc._mqtt.is_connected() and not tripped()
 
-            # ── The backup: broker away for > timeout + grace ─────────
+            # ── Broker up; the operator sets a PV source and a setpoint ─
+            broker.port = rig.port
+            broker.start()
+            assert wait_for(svc._mqtt.is_connected)
+            op = Operator(rig.port)
+            try:
+                op.send("xsphere/commands/pid/top/pv_expr", {"expr": "rtd3"})
+                op.send("xsphere/commands/pid/top/setpoint", {"value_k": 170.0})
+                assert wait_for(lambda: not tripped() and abs(sp_k("top") - 170.0) < 1e-3)
+            finally:
+                op.close()
+
+            # ── The broker goes away for > timeout + grace ────────────
             broker.stop()
             assert wait_for(lambda: not svc._mqtt.is_connected())
-            assert wait_for(lambda: abs(plc.sp_c("top") - SP_SAFE_C) < 1e-3,
-                            timeout=5)              # tripped: LabJack stale
-            time.sleep(4.5)
+            down_at = time.monotonic()
+            samples = []
+            while time.monotonic() - down_at < 5.0:
+                samples.append((tripped(), round(sp_k("top"), 3)))
+                time.sleep(0.1)
+            seen["outage_samples"] = samples
             assert svc._drivers[0].is_polling
 
             # ── Back ──────────────────────────────────────────────────
+            n_lj_before = len(broker.received_on(LJ_TOPIC.format(3)))
             broker.start()
             assert wait_for(svc._mqtt.is_connected)
-            # The service never restarted, so the setpoint it held in memory
-            # is still there and comes back once the interlock clears —
-            # exactly as after a LabJack dropout.  (A restart would have
-            # dropped it and left the zone at 3 K.)
-            seen["sp_back"] = wait_for(
-                lambda: abs(plc.sp_c("top") - (170.0 - K0)) < 1e-3, timeout=8)
-            # The heartbeat published during the outage reached the broker
-            # once, as its newest value.
+            time.sleep(0.4)
+            # No backlog: only the couple of readings since the reconnect.
+            seen["lj_after_reconnect"] = len(broker.received_on(LJ_TOPIC.format(3))) - n_lj_before
+            seen["sp_after"] = sp_k("top")
             seen["heartbeats"] = len(broker.received_on("xsphere/status/service/heartbeat"))
         finally:
-            feeder.close()
+            lj.stop.set()
 
     code, err = run_service(svc, scenario)
     if err:
         raise err
     assert code is None                             # never exited
-    assert seen["sp_back"] is True
+    # Through the whole outage: never tripped, setpoint held at 170 K.
+    assert seen["outage_samples"] and set(seen["outage_samples"]) == {(False, 170.0)}
+    assert abs(seen["sp_after"] - 170.0) < 1e-3
+    assert seen["lj_after_reconnect"] <= 4
     assert seen["heartbeats"] >= 1
 
 
