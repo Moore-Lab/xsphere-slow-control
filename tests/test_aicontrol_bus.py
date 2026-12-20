@@ -229,6 +229,7 @@ def test_subscriptions_on_connect(rig):
     assert t.subscriptions == [
         (SNAPSHOT_TOPIC, 0, False),
         ("xsphere/status/#", 1, False),
+        ("xsphere/sensors/turbo/+", 0, False),               # a pump's "remote" bit
         ("xsphere/test/commands/ai_control/#", 1, True),     # retainHandling = 2
     ]
 
@@ -258,7 +259,7 @@ def test_connect_hooks_reconnect_and_retained_replay(tmp_path):
     clock.advance(5)
     t.set_connected(True)
     assert hooks == [False, True]
-    assert len(t.subscriptions) == 3                                      # re-subscribed
+    assert len(t.subscriptions) == 4                                      # re-subscribed
     raw = bus.raw("xsphere/status/pid/top")
     assert raw["payload"] == {"setpoint_k": 170.0}
     assert raw["retained"] is True
@@ -279,7 +280,8 @@ def test_paho_transport_sets_the_retained_will(tmp_path):
     client = PahoTransport(s)._build_client()          # built only, never connected
     assert client._will_topic == s.status_topic.encode()
     assert json.loads(client._will_payload) == {"online": 0, "armed_heaters": 0,
-                                                "armed_ln2": 0, "armed_pneumatic": 0}
+                                                "armed_ln2": 0, "armed_pneumatic": 0,
+                                                "armed_turbo": 0}
     assert (client._will_qos, client._will_retain) == (1, True)
     assert (client._reconnect_min_delay, client._reconnect_max_delay) == (1, 10)
     assert client._client_id == s.client_id.encode()
@@ -519,6 +521,8 @@ ALLOWED = [
     ("xsphere/commands/pneumatic/ballast/state", {"state": 0}),
     ("xsphere/commands/pneumatic/pump/state", {"state": 1}),
     ("xsphere/commands/pneumatic/bottle/state", {"state": 1}),
+    ("xsphere/commands/turbo/ghs/mode", {"mode": "on"}),
+    ("xsphere/commands/turbo/outer/mode", {"mode": "local"}),
 ]
 
 
@@ -537,9 +541,10 @@ FORBIDDEN = [
     "xsphere/commands/ai_control/rails",
     "xsphere/test/commands/ai_control/arm",
     "xsphere/commands/pv_interlock/limits",
-    "xsphere/commands/turbo/ghs/mode",
-    "xsphere/commands/turbo/outer/mode",
+    # The turbo lock is a person's switch: never the AI's (its mode is allowed).
     "xsphere/commands/turbo_control/enable",
+    "xsphere/commands/turbo/other/mode",
+    "xsphere/commands/turbo/ghs/mode/x",
     "xsphere/commands/pid/top/output",
     "xsphere/commands/pid/top/setpoint_expr",
     "xsphere/commands/pid/top/pv",
@@ -586,7 +591,7 @@ def test_forbidden_topic_raises_even_when_disconnected(rig):
 
 
 def test_allowlist_is_compiled_full_match():
-    assert len(ALLOWED_COMMAND_PATTERNS) == 4
+    assert len(ALLOWED_COMMAND_PATTERNS) == 5
     assert all(isinstance(p, re.Pattern) for p in ALLOWED_COMMAND_PATTERNS)
     assert all(is_allowed_command(topic) for topic, _ in ALLOWED)
     assert not is_allowed_command(None) and not is_allowed_command(b"x")

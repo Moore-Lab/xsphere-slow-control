@@ -14,15 +14,21 @@ service on xbox-pi. Nothing else in this session is meant to reach the hardware.
 - Start every task with `get_overview`, and read again before each write: the
   system moves while you think. `get_guide` explains heaters, LN2, pneumatic
   valves, history and the safety rules in more depth.
-- Reading is always allowed. A write only goes through when Lucas has armed its
-  group (heaters, ln2 or pneumatic) on the Control page,
-  http://xbox-pi:8088/control, and it stays inside his rails. `get_ai_control`
-  shows the arms and rails. You can never change either.
+- Reading is always allowed. A write only goes through while its group
+  (heaters, ln2, pneumatic or turbo) is in force: the instrument is ON on the
+  DAQ and a person has ticked that group's box on the DAQ's Instrument page,
+  http://192.168.8.198:8000/instrument/, and the group is not suspended. It
+  must also stay inside the rails people set on the Control page,
+  http://xbox-pi:8088/control. `get_ai_control` and `get_overview` show both.
+  You can never change the grant, the boxes, a suspension or the rails.
 - Give every write a short, honest `reason`. It goes in the audit log Lucas reads.
 - A refusal is final. Do not retry with small variations, and do not look for
   another route: other tools, other sessions, the web pages, MQTT or files.
-  Tell Lucas what was refused, quote the reason, and say what he would have to
-  change (arm a group, widen a rail, enable a gate) if he wants it done.
+  Tell Lucas what was refused, quote the reason, and say what a person would
+  have to change (tick a box on the DAQ, turn the instrument on, resume a
+  suspension, widen a rail, enable a gate) if he wants it done.
+- Never start a turbo pump unless Lucas asked for exactly that: the tool checks
+  neither the backing pump nor a pressure.
 - `confirmed: false` means the status never showed the change. Read
   `get_overview` and report what you see before doing anything else.
 - When in doubt, read and ask. Do not write.

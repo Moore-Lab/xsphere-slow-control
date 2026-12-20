@@ -8,8 +8,9 @@ which drift (the Control page hint still gives the old interlock default; the
 architecture notes give the old XV3 threshold).
 
 ``get_overview`` is the AI's starting point: one page of plain text that says
-what each software zone physically is, what the AI may do *right now* (arms ×
-rails × the PLC's own gates), and a computed list of warnings — the facts that
+what each software zone physically is, what the AI may do *right now* (the
+DAQ's grant × suspensions × rails × the PLC's own gates), and a computed list
+of warnings — the facts that
 make a write pointless or dangerous (no PV source, interlock tripped, Sequencer
 running, a level feed frozen …).  ``format: "json"`` gives the same data as
 JSON.
@@ -26,8 +27,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .actions import (NGE_TOPIC, SEQUENCER_TOPIC, TRACKERS_TOPIC, ArgError,
                       parse_numeric_expr, validate_args)
-from .arms import CONTROL_PAGE, GROUPS, INTERLOCKS_TOPIC, PV_INTERLOCK_TOPIC, utc_iso
-from .zones import CHANNELS, PNEUMATIC_GATE_TOPIC, VALVES, VESSELS, ZONES
+from .arms import (CONTROL_PAGE, GROUPS, INTERLOCKS_TOPIC, PV_INTERLOCK_TOPIC,
+                   utc_iso)
+from .zones import (CHANNELS, PNEUMATIC_GATE_TOPIC, TURBO_GATE_TOPIC, TURBOS, VALVES, VESSELS,
+                    ZONES)
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +40,7 @@ try:                                               # tz data may be missing on W
 except Exception:                                  # noqa: BLE001
     _LOCAL_TZ = None
 
-GUIDE_TOPICS = ("all", "heaters", "ln2", "pneumatic", "history", "safety")
+GUIDE_TOPICS = ("all", "heaters", "ln2", "pneumatic", "turbo", "history", "safety")
 MAX_STATES = 40
 
 READ_SCHEMAS: Dict[str, dict] = {
@@ -86,10 +89,11 @@ _AI_TOOL_PATTERNS = [
     (re.compile(r"valve_(cryostat|primary_xe|ballast)"), "set_ln2_valve"),
     (re.compile(r"valve_(cryostat|primary_xe|ballast)_auto_(open|close)"), "set_ln2_auto"),
     (re.compile(r"pneumatic_(ballast|pump|bottle)"), "set_pneumatic_valve"),
+    (re.compile(r"turbo_(ghs|outer)_mode"), "set_turbo_mode"),
 ]
 
 _RAW_PREFIXES = ("xsphere/status/pid/", "xsphere/status/valve/", "xsphere/status/nge",
-                 "xsphere/status/pneumatic")
+                 "xsphere/status/pneumatic", "xsphere/status/turbo")
 
 
 def ai_tool_for(state_id: str) -> Optional[str]:
@@ -239,15 +243,36 @@ def _pneumatic_allowance(rails, gate_on: Optional[bool]) -> str:
     return text
 
 
+def _turbo_allowance(rails, gate_on: Optional[bool]) -> str:
+    parts = []
+    for pmp in TURBOS:
+        tr = rails.turbo(pmp)
+        what = [w for w, k in (("start", "may_start"), ("stop", "may_stop"),
+                               ("hand back", "may_set_mode")) if tr[k]]
+        if what:
+            parts.append(f"{pmp} {'/'.join(what)} (≥ {_f(tr['min_interval_s'])} s apart)")
+    if not parts:
+        return ""
+    text = "; ".join(parts)
+    if gate_on is not True:
+        text = ("nothing while turbo control is disabled on the Control page; with it "
+                "enabled: " + text)
+    return text
+
+
 def may_now(arms, rails, bus, heater_hold: Optional[dict] = None) -> Dict[str, str]:
-    """One sentence per group: what the AI could do right now (arms × rails × gates).
-    ``heater_hold`` is the supervisor's level-stale hold, if one is running."""
+    """One sentence per group: what the AI could do right now (in force ×
+    rails × gates).  ``heater_hold`` is the supervisor's level-stale hold, if
+    one is running."""
     il = None
     r = bus.raw(PV_INTERLOCK_TOPIC)
     if r and isinstance(r["payload"], dict):
         il = r["payload"]
     gate = bus.live_payload(PNEUMATIC_GATE_TOPIC, 3.0)
     gate_on = isinstance(gate, dict) and gate.get("enabled") == 1
+    tgate = bus.live_payload(TURBO_GATE_TOPIC, 6.0)
+    tgate_on = isinstance(tgate, dict) and tgate.get("enabled") == 1
+    grant_mode = getattr(arms, "mode", "arms") == "grant"
     out = {}
     for g in GROUPS:
         if rails.error:
@@ -256,7 +281,8 @@ def may_now(arms, rails, bus, heater_hold: Optional[dict] = None) -> Dict[str, s
         else:
             allowed = (_heater_allowance(rails) if g == "heaters" else
                        _ln2_allowance(rails) if g == "ln2" else
-                       _pneumatic_allowance(rails, gate_on))
+                       _pneumatic_allowance(rails, gate_on) if g == "pneumatic" else
+                       _turbo_allowance(rails, tgate_on))
             why = "no rails allow anything in this group"
         if g == "heaters" and allowed and il and il.get("tripped") is True:
             allowed = "nothing while the PV interlock is tripped; after it clears: " + allowed
@@ -267,6 +293,10 @@ def may_now(arms, rails, bus, heater_hold: Optional[dict] = None) -> Dict[str, s
                        + allowed)
         if arms.is_armed(g):
             out[g] = allowed if allowed else f"nothing — {why}"
+        elif grant_mode:
+            not_why = arms.why(g) if hasattr(arms, "why") else None
+            out[g] = (f"nothing (not in force: {not_why or 'not granted'})"
+                      + (f"; if in force: {allowed}" if allowed else f"; {why}"))
         else:
             out[g] = ("nothing (not armed)" + (f"; if armed: {allowed}" if allowed else
                                                f"; {why}"))
@@ -360,6 +390,7 @@ class Reads:
                             "service_alive": val("service_alive"), "counts": counts,
                             "mqtt_connected": self.bus.connected()},
             "arms": self.arms.snapshot(),
+            "instrument": self.arms.instrument_view(),
         }
         hold = self.heater_hold() if self.heater_hold is not None else None
         out["may_now"] = may_now(self.arms, self.rails, self.bus, hold)
@@ -478,7 +509,8 @@ class Reads:
                              "frequency_hz": val(f"turbo_{p}_frequency"),
                              "mode": val(f"turbo_{p}_mode"),
                              "connected": val(f"turbo_{p}_connected")}
-                         for p in ("ghs", "outer")}
+                         for p in TURBOS}
+        out["turbo_control_enabled"] = val("turbo_control_enabled")
         out["ramps"] = self.ramps.status() if self.ramps is not None else []
         out["warnings"] = self._warnings(out, states, counts, age, val)
         recent = [e for e in self.audit.recent(60)
@@ -565,8 +597,23 @@ class Reads:
                          f"{t['ai_timer']['deadline_utc']} if still open")
         gate_on = out["pneumatic"]["gate_enabled"] == 1
         if self.arms.is_armed("pneumatic") and not gate_on:
-            w.append("pneumatic is armed for the AI but the PLC's pneumatic valve gate is "
+            w.append("pneumatic is in force for the AI but the PLC's pneumatic valve gate is "
                      "disabled — no gas valve can move")
+        tgate = self.bus.live_payload(TURBO_GATE_TOPIC, 6.0)
+        if self.arms.is_armed("turbo") and not (isinstance(tgate, dict)
+                                                and tgate.get("enabled") == 1):
+            w.append("turbo is in force for the AI but turbo control is disabled on the Control "
+                     "page — no turbo command can go through")
+        inst = out.get("instrument") or {}
+        if inst.get("mode") == "grant" and not inst.get("available"):
+            w.append(f"the Pi cannot check the DAQ's grant ({inst.get('secret')}) — nothing is "
+                     f"in force")
+        for g in GROUPS:
+            sp = ((inst.get("groups") or {}).get(g) or {}).get("suspended")
+            if sp:
+                w.append(f"{g} is suspended since {sp['since_utc']}: {'; '.join(sp['reasons'])}"
+                         + (" — a person must resume it" if sp["latched"]
+                            else f" — back by itself if healthy by {sp['restore_by_utc']}"))
         stale = [sid for sid, v in states.items()
                  if isinstance(v, dict) and v.get("freshness") in ("stale", "invalid")]
         if stale:
@@ -585,17 +632,37 @@ class Reads:
                  f"{_f(sc['snapshot_age_s'])} s old · states {cnt.get('fresh', '?')} fresh / "
                  f"{cnt.get('stale', '?')} stale / {cnt.get('invalid', '?')} invalid · MQTT "
                  f"{'connected' if sc['mqtt_connected'] else 'DISCONNECTED'}")
-        arms = []
-        for g, a in d["arms"].items():
-            if a["armed"]:
-                arms.append(f"{g} ARMED (" + (f"until {local_time(a['expires_utc'])}"
-                                              if a["expires_utc"] else "no time limit")
-                            + (f", by {a['by']}" if a.get("by") else "") + ")")
-            else:
-                ld = a.get("last_disarm")
-                arms.append(f"{g} off" + (f" ({local_time(ld['utc'])}: {ld['reason']})"
-                                          if ld else ""))
-        L.append("AI arms: " + " · ".join(arms) + f" — Lucas arms on {CONTROL_PAGE}")
+        inst = d.get("instrument") or {}
+        if inst.get("mode") == "grant":
+            on = inst.get("on")
+            head = ("Instrument ON (from the DAQ" + (f", turned on by {inst['by']}"
+                                                     if inst.get("by") else "")
+                    + (f" since {local_time(inst['since_utc'])}" if inst.get("since_utc") else "")
+                    + ")" if on else "Instrument OFF (from the DAQ)" if on is False
+                    else "Instrument state unknown (no trusted grant from the DAQ)")
+            age = inst.get("grant_age_s")
+            head += (f" · grant seq {inst.get('seq')}, {_f(age)} s old" if age is not None
+                     else "")
+            L.append(head + f" — people tick what the AI may use at {inst.get('instrument_page')}")
+            parts = []
+            for g in GROUPS:
+                gi = (inst.get("groups") or {}).get(g) or {}
+                parts.append(f"{g} IN FORCE" if gi.get("in_force")
+                             else f"{g} off ({gi.get('why')})")
+            L.append("AI groups: " + " · ".join(parts))
+        else:
+            arms = []
+            for g, a in d["arms"].items():
+                if a["armed"]:
+                    arms.append(f"{g} ARMED (" + (f"until {local_time(a['expires_utc'])}"
+                                                  if a["expires_utc"] else "no time limit")
+                                + (f", by {a['by']}" if a.get("by") else "") + ")")
+                else:
+                    ld = a.get("last_disarm")
+                    arms.append(f"{g} off" + (f" ({local_time(ld['utc'])}: {ld['reason']})"
+                                              if ld else ""))
+            L.append("AI arms (fallback arms mode): " + " · ".join(arms)
+                     + f" — Lucas arms on {CONTROL_PAGE}")
         L.append("AI may now:")
         for g, s in d["may_now"].items():
             L.append(f"  {g}: {s}")
@@ -696,9 +763,11 @@ class Reads:
             parts = [f"{sid} {_f(r['value'], 3)} {r['unit'] or ''}".rstrip()
                      for sid, r in d["vacuum"].items()]
             L.append("Vacuum: " + " · ".join(parts))
-        L.append("Turbos (read-only): " + " · ".join(
+        L.append("Turbos: " + " · ".join(
             f"{p} {_f(x['state'])} {_f(x['frequency_hz'])} Hz (mode {_f(x['mode'])})"
-            for p, x in d["turbos"].items()))
+            for p, x in d["turbos"].items())
+            + f" · turbo control (human lock) "
+              f"{'enabled' if d.get('turbo_control_enabled') in (1, True) else 'DISABLED'}")
         if d["ramps"]:
             L.append("AI ramps: " + "; ".join(
                 f"{r['zone']} → {_f(r['target_k'])} K at {_f(r['rate_k_per_min'])} K/min, now "
@@ -795,15 +864,21 @@ class Reads:
         except ArgError as e:
             return self._invalid("get_ai_control", str(e))
         status = self.status_fn() if self.status_fn is not None else {
-            "arms": self.arms.snapshot(), "rails": self.rails.stored(),
+            "arms": self.arms.snapshot(), "instrument": self.arms.instrument_view(),
+            "rails": self.rails.stored(),
             "rails_error": self.rails.error, "rails_stale_zones": self.rails.stale_zones,
             "may_now": may_now(self.arms, self.rails, self.bus)}
         out = {"ok": True, "tool": "get_ai_control"}
         out.update(status)
         out["rails_in_force"] = self.rails.get()
         out["rails_note"] = ("rails = the document as Lucas saved it; rails_in_force = what writes "
-                             "are checked against (stale zones count as unset). Only Lucas can "
-                             "change them, on the Control page.")
+                             "are checked against (stale zones count as unset). Only a person "
+                             "signed in with a DAQ account can change them, on the Control page.")
+        out["instrument_note"] = ("instrument = what the DAQ's signed grant allows: a group is in "
+                                  "force only while the instrument is ON and its box is ticked "
+                                  "on the DAQ's Instrument page, and it is not suspended. No tool "
+                                  "here can change the grant, the boxes, a suspension or the "
+                                  "rails.")
         if self.actions is not None:
             out["last_ai_setpoints"] = self.actions.zone_ai_setpoints()
         out["audit"] = self.audit.recent(20)
@@ -828,7 +903,7 @@ class Reads:
         topic = a.get("topic", "all")
         parts = {"safety": self._guide_safety, "heaters": self._guide_heaters,
                  "ln2": self._guide_ln2, "pneumatic": self._guide_pneumatic,
-                 "history": self._guide_history}
+                 "turbo": self._guide_turbo, "history": self._guide_history}
         if topic == "all":
             return False, "\n\n".join(fn() for fn in parts.values())
         return False, parts[topic]()
@@ -837,22 +912,32 @@ class Reads:
         return f"""\
 ## Safety model (read first)
 - You act on the xsphere cryostat ONLY through these tools. Reads are always allowed.
-- Writes need Lucas to ARM the group (heaters | ln2 | pneumatic) on the Control page
-  ({CONTROL_PAGE}) and stay inside his RAILS (get_ai_control shows both). You can never
-  change arms or rails, and nothing you can call does.
-- Arms lapse after general.arm_hours and are dropped automatically when this service
-  reconnects to the broker, slowcontrol restarts, or the snapshot is > 30 s old; heaters
-  also on a PV-interlock trip or interlocks not-ok. Disarming moves no hardware.
+- A write to a group (heaters | ln2 | pneumatic | turbo) goes through only while that group
+  is IN FORCE: the instrument is ON on the DAQ and a person has ticked the group's box on
+  the DAQ's Instrument page ({self.arms.instrument_page}), and the group is not suspended.
+  (In the fallback "arms" mode a person arms the group on the Control page instead.) Every
+  write also stays inside the RAILS a person set on the Control page ({CONTROL_PAGE}).
+  get_ai_control and get_overview show both. You can never change the grant, the boxes, a
+  suspension or the rails, and nothing you can call does.
+- No fresh signed grant from the DAQ refuses every write at once; running ramps pause, and
+  stop if none arrives for the grace time. Instrument OFF or a box unticked stops them.
+  Nothing moves hardware on any of these.
+- Automatic SUSPENSIONS: when this service reconnects to the broker, slowcontrol restarts,
+  or the snapshot is > 30 s old (all groups), or on a PV-interlock trip or interlocks
+  not-ok (heaters), the group is suspended. It comes back by itself if everything is
+  healthy again within the restore window; after that a person must resume it. The LN2
+  auto-close firing suspends ln2 until a person resumes it.
 - With level_stale_grace_s > 0 (get_ai_control), interlocks not-ok with only
   level_stale/ballast and level_stale/primary_xe (the GHS ESP32, which also sends the Setra
-  pressures, is quiet) HOLD the heaters instead (heater_hold): the arm stays, but every
-  heater write is refused; writes are allowed again when the interlocks clear, and the
-  heaters disarm if the hold outlasts the grace.
+  pressures, is quiet) HOLD the heaters instead (heater_hold): the group stays in force, but
+  every heater write is refused; writes are allowed again when the interlocks clear, and
+  the heaters are suspended if the hold outlasts the grace.
 - Every write is refused while the Sequencer runs or a tracker is enabled (they would
   overwrite you a second later), when the snapshot is > 5 s old, or slowcontrol's heartbeat
   is stale. One write at a time; ≤ 20 write calls a minute.
 - A refusal is final: do not retry with variations or look for another route. Tell Lucas
-  what was refused, quote the reason, say what he would have to change.
+  what was refused, quote the reason, say what a person would have to change (which box to
+  tick on the DAQ, the instrument to turn on, a suspension to resume, a rail).
 - `confirmed: false` means the status never showed the change: read get_overview and report
   before anything else.
 - Give every write a short honest `reason` (plain text, one line); it is in the audit Lucas
@@ -863,7 +948,7 @@ class Reads:
         zl = "\n".join(f"  - {self.zones.describe(z)}" for z in ZONES)
         ch = "\n".join(f"  - NGE ch{c}: {self.zones.channels[c]['label']}" for c in CHANNELS)
         return f"""\
-## Heaters (arm group: heaters)
+## Heaters (group: heaters)
 - Zone names are SOFTWARE names; what each one physically is:
 {zl}
 {ch}
@@ -911,7 +996,7 @@ class Reads:
                              if self.zones.vessels[v]["esp32_state"] else "")
                           for v in VESSELS)
         return f"""\
-## LN2 fill valves (arm group: ln2)
+## LN2 fill valves (group: ln2)
 {lines}
 - The PLC ladder does the filling logic: auto-close shuts the valve when the vessel is full
   or the fill timer runs out — and that timer only runs with auto-close armed; auto-open
@@ -936,17 +1021,35 @@ class Reads:
     def _guide_pneumatic(self) -> str:
         lines = "\n".join(f"  - {v}: {self.zones.valves[v]['label']}" for v in VALVES)
         return f"""\
-## Pneumatic gas valves (arm group: pneumatic)
+## Pneumatic gas valves (group: pneumatic)
 {lines}
 - open / close are in VALVE terms. Ballast and bottle are normally OPEN (their relay
   closes them); the pump valve is normally CLOSED.
-- Two locks: the AI arm AND the PLC's own pneumatic valve gate on the Control page. Both
-  must be on; the PLC refuses a command while its gate is off and the tool reports that.
+- Two locks: the group in force AND the PLC's own pneumatic valve gate on the Control page.
+  Both must be on; the PLC refuses a command while its gate is off and the tool reports
+  that. Only a person can enable that gate.
 - Rails: may_open / may_close per valve, forbid_open_together pairs (checked against live
   status, and against an AI open of the partner that was not confirmed in the last 2 min —
   it may still be on its way), min_interval_s between commands to one valve.
 - Ballast + bottle open is the walk-away-safe buffer for the xenon if cooling is lost;
   do not change them unless Lucas asked for exactly that."""
+
+    def _guide_turbo(self) -> str:
+        return f"""\
+## Turbo pumps (group: turbo)
+- ghs = the gas handling system + science chamber turbo; outer = the outer-vacuum turbo
+  (Leybold TURBOVAC 90 i, driven over USB by slowcontrol's turbovac driver).
+- set_turbo_mode(pump, mode): on = start it and hold it running; off = stop it and hold it
+  stopped; local = hand it back to its stand. Neither pump has anything on its X1 start
+  input, so "local" stops it about 10 s later.
+- Two locks: the group in force AND "turbo control" enabled on the Control page
+  ({CONTROL_PAGE}). Only a person can enable that; you can never change it.
+- Rails per pump: may_start (on), may_stop (off), may_set_mode (local), and min_interval_s
+  between your commands to one pump. A pump must be connected and pinned to its serial.
+- Confirmed when the driver's status shows the new mode; for on / off the pump must also
+  report the bus (USB) in control, which it never does while its TURBOLAB lead is plugged in.
+- A start does not check the backing pump or a pressure: ask a person before starting a
+  pump unless they told you to."""
 
     def _guide_history(self) -> str:
         try:

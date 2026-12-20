@@ -6,9 +6,10 @@ What this module guarantees, whatever the code above it does:
 * **A command allowlist at the publish layer.**  :meth:`Bus.publish_command`
   only ever emits the topics in :data:`ALLOWED_COMMAND_PATTERNS` (PID setpoint /
   mode / PV source, NGE output / voltage / current, LN2 valve state / auto
-  flags, pneumatic valve state).  Anything else — the pneumatic gate, the AI's
-  own arm / rails topics, the PV interlock limits, turbos, gradient, PID output
-  or gains — raises :class:`ForbiddenTopicError`.  That is a programming error,
+  flags, pneumatic valve state, a turbo pump's mode).  Anything else — the
+  pneumatic and turbo gates (``*_control/enable``), the AI's own arm / rails
+  topics, the PV interlock limits, gradient, PID output or gains — raises
+  :class:`ForbiddenTopicError`.  That is a programming error,
   not a refusal: no tool may reach those topics at all.
 * **Commands are fire-once.**  qos 0, never retained, serialised with
   ``allow_nan=False`` and only sent while the client is connected.  paho keeps
@@ -56,11 +57,14 @@ log = logging.getLogger(__name__)
 
 SNAPSHOT_TOPIC = "xsphere/state/snapshot"
 STATUS_FILTER = "xsphere/status/#"
+#: The turbo pumps' readings: whether a pump reports the bus (USB) in control
+#: ("remote") is only there, not in its status topic.
+TURBO_SENSORS_FILTER = "xsphere/sensors/turbo/+"
 
 #: Retained last-will (and the explicit goodbye on SIGTERM): the Control page
 #: then shows the service as down and nothing as armed.
 OFFLINE_STATUS: Dict[str, int] = {"online": 0, "armed_heaters": 0, "armed_ln2": 0,
-                                  "armed_pneumatic": 0}
+                                  "armed_pneumatic": 0, "armed_turbo": 0}
 
 #: The only command topics this service may ever publish (full match).
 ALLOWED_COMMAND_PATTERNS: Tuple[Pattern[str], ...] = tuple(re.compile(p) for p in (
@@ -68,6 +72,9 @@ ALLOWED_COMMAND_PATTERNS: Tuple[Pattern[str], ...] = tuple(re.compile(p) for p i
     r"xsphere/commands/nge/(1|2|3)/(output|voltage|current)",
     r"xsphere/commands/valve/(cryostat|primary_xe|ballast)/(state|auto_open|auto_close)",
     r"xsphere/commands/pneumatic/(ballast|pump|bottle)/state",
+    # The turbo pumps' mode only — never xsphere/commands/turbo_control/enable,
+    # the human lock in front of it.
+    r"xsphere/commands/turbo/(ghs|outer)/mode",
 ))
 
 
@@ -465,8 +472,10 @@ class Bus:
             t = self._transport
             t.subscribe(SNAPSHOT_TOPIC, qos=0)
             t.subscribe(STATUS_FILTER, qos=1)
+            t.subscribe(TURBO_SENSORS_FILTER, qos=0)
             t.subscribe(f"{self._cmd_prefix}/#", qos=1, no_retained=True)
-            log.info("Subscribed: %s, %s, %s/# (no retained)%s", SNAPSHOT_TOPIC, STATUS_FILTER,
+            log.info("Subscribed: %s, %s, %s, %s/# (no retained)%s", SNAPSHOT_TOPIC,
+                     STATUS_FILTER, TURBO_SENSORS_FILTER,
                      self._cmd_prefix, " — reconnect" if is_reconnect else "")
             for hook in list(self._connect_hooks):
                 try:
