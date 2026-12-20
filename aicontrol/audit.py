@@ -37,7 +37,11 @@ from typing import Any, Callable, Deque, Dict, List, Optional
 log = logging.getLogger(__name__)
 
 KINDS = ("action", "refused", "arm", "disarm", "auto_disarm", "rails", "rails_refused",
-         "note", "ramp", "auto_close", "heater_hold")
+         "note", "ramp", "auto_close", "heater_hold",
+         # Instrument On/Off (2026-12-20): grant transitions and problems,
+         # suspensions undone by themselves / latched / resumed by a person,
+         # sign-ins on the Pi with a DAQ account and refused sign-in tokens.
+         "instrument", "restore", "latch", "resume", "signin", "auth_failed")
 
 PUBLISH_LAST = 50
 PUBLISH_MIN_INTERVAL_S = 1.0

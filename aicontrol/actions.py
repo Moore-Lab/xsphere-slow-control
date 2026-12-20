@@ -16,7 +16,9 @@ Every write goes through the same pipeline, in this order (DESIGN §8):
    second write is refused, never queued.  The heater ramp thread uses the
    same lock.  The lock is never needed by the MQTT thread, so a disarm is
    never stuck behind a write waiting for its confirmation.
-3. **Armed** (the human's arm for the tool's group).
+3. **In force**: the tool's group is granted by the DAQ's signed grant
+   (Instrument ON with its box ticked; or, in arms mode, armed on the Control
+   page) and not suspended (aicontrol/arms.py).
 4. **Rails** for the specific item (an invalid rails file refuses everything).
 5. **Preconditions**: broker connected, snapshot ≤ 5 s old, slowcontrol's
    heartbeat fresh, Sequencer not running, no enabled tracker (both would
@@ -27,7 +29,7 @@ Every write goes through the same pipeline, in this order (DESIGN §8):
    minute.  Calls that send nothing (refusals, no-ops) beyond 30 a minute are
    counted, and summed up in one audit entry, instead of each being audited.
 7. **Publish** through :meth:`Bus.publish_command` (allowlisted topics only),
-   re-checking the arm immediately before every single publish.
+   re-checking "in force" immediately before every single publish.
 8. **Confirm** from the status topics (two consecutive messages where it
    matters); "not confirmed" is reported, and a PV source change that does not
    confirm is reverted.
@@ -35,8 +37,8 @@ Every write goes through the same pipeline, in this order (DESIGN §8):
 
 Refusals are results (``ok: false`` + a sentence saying what is missing), not
 exceptions: the model has to read why.  The service's own safety actions (the
-LN2 auto-close, reverting a PV source) are the only publishes made without an
-arm.
+LN2 auto-close, reverting a PV source) are the only publishes made without
+the group in force.
 """
 
 from __future__ import annotations
@@ -53,7 +55,9 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from .arms import CONTROL_PAGE, LOG_TEXT_MAX, PV_INTERLOCK_TOPIC, log_text, utc_iso
-from .zones import PNEUMATIC_GATE_TOPIC, VALVES, VESSELS, ZONES
+from .zones import (PNEUMATIC_GATE_TOPIC, TURBO_GATE_TOPIC, TURBO_MODES, TURBOS, VALVES,
+                    VESSELS, ZONES, turbo_command_topic, turbo_sensor_topic,
+                    turbo_status_topic)
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +73,7 @@ PID_LIVE_S = 3.0             # PLC status is published every ~1 s poll
 VALVE_LIVE_S = 3.0
 GATE_LIVE_S = 3.0
 NGE_LIVE_S = 5.0             # NGE status every 1 s poll; registry period 2 s
+TURBO_LIVE_S = 6.0           # turbovac status every 2 s poll
 INTERLOCK_MARGIN_K = 5.0
 PV_AGREE_K = 5.0             # |pv_k − pv_expr_value_k| for "the PV is being fed"
 PV_SWITCH_MAX_JUMP_K = 10.0
@@ -215,6 +220,18 @@ WRITE_SCHEMAS: Dict[str, dict] = {
             "open": {"type": "boolean", "description": "true = open (valve terms), "
                                                        "false = close."},
             "reason": _REASON}},
+    "set_turbo_mode": {
+        "type": "object", "additionalProperties": False,
+        "required": ["pump", "mode", "reason"],
+        "properties": {
+            "pump": {"type": "string", "enum": list(TURBOS),
+                     "description": "ghs (gas handling system + science chamber) or outer "
+                                    "(outer vacuum)."},
+            "mode": {"type": "string", "enum": list(TURBO_MODES),
+                     "description": "on = start it and hold it running; off = stop it and "
+                                    "hold it stopped; local = hand it back to its stand (with "
+                                    "nothing on its X1 input it then stops about 10 s later)."},
+            "reason": _REASON}},
     "add_note": {
         "type": "object", "additionalProperties": False,
         "required": ["text"],
@@ -228,7 +245,8 @@ GROUP_OF: Dict[str, Optional[str]] = {
     "set_heater_setpoints": "heaters", "set_heater_gradient": "heaters",
     "start_heater_ramp": "heaters", "stop_heater_ramp": None, "set_heater_auto": "heaters",
     "set_pv_source": "heaters", "set_heater_supply": "heaters", "set_ln2_valve": "ln2",
-    "set_ln2_auto": "ln2", "set_pneumatic_valve": "pneumatic", "add_note": None,
+    "set_ln2_auto": "ln2", "set_pneumatic_valve": "pneumatic", "set_turbo_mode": "turbo",
+    "add_note": None,
 }
 
 
@@ -501,6 +519,7 @@ class Actions:
         self._pn_last: Dict[str, float] = {}
         # valve → the AI's last gas-valve command {"want", "ts", "seq", "pending"}
         self._pn_cmd: Dict[str, dict] = {}
+        self._turbo_last: Dict[str, float] = {}
         # Supervisor.heater_hold: the level-stale grace's hold, or None.
         self._heater_hold: Optional[Callable[[], Optional[dict]]] = None
         if ramps is not None:
@@ -698,7 +717,7 @@ class Actions:
         before every publish."""
         if check_arm and call.group is not None and not self.arms.is_armed(call.group):
             if call.published:
-                raise Refusal(f"{call.group} were disarmed during the call; "
+                raise Refusal(f"{call.group} stopped being in force during the call; "
                               f"{len(call.published)} command(s) had already been sent, the "
                               f"rest were not")
             raise Refusal(self.arms.not_armed_text(call.group))
@@ -1180,6 +1199,8 @@ class Actions:
         confirmation), so the write lock is only held for the checks and the
         publish.
         """
+        if self._ramp_paused(zone, entry):
+            return "busy", None
         if not self.write_lock.acquire(blocking=False):
             return "busy", None
         try:
@@ -1211,7 +1232,9 @@ class Actions:
                 now = self._clock()
                 with self._stats_lock:
                     last = self._zone_ai.get(zone)
-                anchor = max(last["ts"] if last else entry["started_ts"], entry["started_ts"])
+                # After a pause the rate counts from the end of the pause: no jump.
+                anchor = max(last["ts"] if last else entry["started_ts"], entry["started_ts"],
+                             float(entry.get("resume_ts") or 0.0))
                 minutes = min(max((now - anchor) / 60.0, 0.0), RATE_CAP_MIN)
                 step = float(entry["rate_k_per_min"]) * minutes
                 zr = self.rails.zone(zone)
@@ -1238,9 +1261,22 @@ class Actions:
                          _fmt(target))
                 return "stepped", nxt
             except Refusal as r:
+                if self._ramp_paused(zone, entry):   # the grant went stale meanwhile
+                    return "busy", None
                 return "stop", r.text
         finally:
             self.write_lock.release()
+
+    def _ramp_paused(self, zone: str, entry: dict) -> bool:
+        """A short gap in the DAQ's grant pauses a ramp instead of stopping it:
+        no step without a fresh grant, and the rate starts again from the end
+        of the pause (no catch-up jump).  Past the grace, the heaters are torn
+        down and the ramp stops."""
+        if not self.arms.paused("heaters"):
+            return False
+        if self.ramps is not None:
+            self.ramps.update(zone, entry["id"], resume_ts=self._clock())
+        return True
 
     def set_heater_auto(self, args: Any) -> Tuple[bool, dict]:
         def body(call: _Call) -> None:
@@ -1990,6 +2026,93 @@ class Actions:
                                      + ("" if "state" in st2 else " (the PLC did not report the "
                                         "relay state)"))
         return self._run("set_pneumatic_valve", args, body)
+
+    # ── turbo pumps ───────────────────────────────────────────────────────
+
+    _TURBO_RAIL = {"on": "may_start", "off": "may_stop", "local": "may_set_mode"}
+    _TURBO_VERB = {"on": "start", "off": "stop", "local": "hand back to its stand"}
+    _TURBO_WORD = {"on": "ON (started and held running)",
+                   "off": "OFF (stopped and held stopped)",
+                   "local": "handed back to its stand (with nothing on its X1 input it stops "
+                            "about 10 s later)"}
+
+    def set_turbo_mode(self, args: Any) -> Tuple[bool, dict]:
+        def body(call: _Call) -> None:
+            pump, mode = call.args["pump"], call.args["mode"]
+            self._require_armed(call)
+            self._require_rails_ok()
+            tr = self.rails.turbo(pump)
+            rail = self._TURBO_RAIL[mode]
+            if not tr[rail]:
+                raise Refusal(f"turbo {pump}: Lucas's rails do not let the AI "
+                              f"{self._TURBO_VERB[mode]} it ({rail} is false)")
+            self._require_global()
+            gate = self.bus.live_payload(TURBO_GATE_TOPIC, TURBO_LIVE_S)
+            if not isinstance(gate, dict) or gate.get("control_allowed") is False:
+                raise Refusal("the turbo driver is not reporting turbo control (no live "
+                              "xsphere/status/turbo_control), or turbovac.allow_control is off "
+                              "in slowcontrol's config")
+            if gate.get("enabled") != 1 or isinstance(gate.get("enabled"), bool):
+                raise Refusal("turbo control is disabled on the Control page — a person must "
+                              "enable it there as well; it is a second, separate lock the AI can "
+                              "never change")
+            topic = turbo_status_topic(pump)
+            st = self.bus.live_payload(topic, TURBO_LIVE_S)
+            if not isinstance(st, dict):
+                raise Refusal(f"turbo {pump}: no live status from the turbo driver")
+            if st.get("connected") is not True:
+                raise Refusal(f"turbo {pump}: the pump is not connected (no USB link)")
+            if st.get("pinned") is not True:
+                raise Refusal(f"turbo {pump}: the pump is not pinned to its serial number in "
+                              f"config.yaml, so the driver will not command it")
+            interval = float(tr["min_interval_s"])
+            now = self._clock()
+            last = self._turbo_last.get(pump)
+            if last is not None and now - last < interval:
+                raise Refusal(f"turbo {pump}: commanded {now - last:.0f} s ago; wait "
+                              f"{interval - (now - last):.0f} s more (min_interval_s "
+                              f"{interval:g})")
+            sensor = turbo_sensor_topic(pump)
+            if st.get("mode") == mode:
+                call.noop = True
+                call.detail = f"turbo {pump} already in mode {mode}"
+                call.note = f"{pump} is already in mode {mode}; nothing sent"
+                call.readback[pump] = self._turbo_readback(pump)
+                return
+            self._take_write_slot()
+            seq0, sseq0 = self._seq(topic), self._seq(sensor)
+            self._turbo_last[pump] = self._clock()
+            self._publish(call, turbo_command_topic(pump), {"mode": mode})
+            call.detail = f"turbo {pump} → {self._TURBO_WORD[mode]} (was {st.get('mode')})"
+            checks = [(topic, seq0, lambda p: p.get("mode") == mode)]
+            self.bus.wait_for(lambda: self._wait_consecutive(checks, timeout=0),
+                              self.confirm_timeout_s)
+            call.confirmed = self._wait_consecutive(checks, timeout=0)
+            if mode in ("on", "off") and call.confirmed:
+                # Bit 10 is only obeyed while the pump hands the bus (USB) the
+                # control right; on its TURBOLAB's RS 485 lead it never does.
+                def obeys() -> bool:
+                    r = self.bus.raw(sensor)
+                    return bool(r) and r["seq"] > sseq0 and isinstance(r["payload"], dict) \
+                        and r["payload"].get("remote") == 1
+                if not self.bus.wait_for(obeys, self.confirm_timeout_s):
+                    call.warnings.append(f"{pump} does not report the bus (USB) in control — if "
+                                         f"its TURBOLAB lead is plugged in, the pump ignores "
+                                         f"this command")
+            call.readback[pump] = self._turbo_readback(pump)
+            if not call.confirmed:
+                ev = (self._payload(topic) or {}).get("event")
+                call.warnings.append(f"not confirmed: the turbo driver's status did not show "
+                                     f"mode {mode} within {self.confirm_timeout_s:g} s"
+                                     + (f" (its last event: {_show(ev)})" if ev else ""))
+        return self._run("set_turbo_mode", args, body)
+
+    def _turbo_readback(self, pump: str) -> dict:
+        st = self._payload(turbo_status_topic(pump)) or {}
+        sens = self._payload(turbo_sensor_topic(pump)) or {}
+        return {"mode": st.get("mode"), "event": st.get("event"), "remote": sens.get("remote"),
+                "state": sens.get("state"), "frequency_hz": sens.get("frequency_hz"),
+                "drive_on": sens.get("drive_on")}
 
     # ── notes ─────────────────────────────────────────────────────────────
 

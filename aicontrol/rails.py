@@ -9,14 +9,15 @@ change the rails is :meth:`RailsStore.replace`, which the service calls for a
 human's MQTT message on ``<cmd_prefix>/rails`` (the Control page's rails
 editor); no AI tool reaches it.
 
-Schema (version 2; every key required in a stored document, unknown keys
+Schema (version 3; every key required in a stored document, unknown keys
 rejected, numbers finite int/float and never bool)::
 
-    {"version": 2,
+    {"version": 3,
      "revision": int,                          # managed here, ignored in input
      "zone_fingerprints": {zone: str},         # set here on save, ignored in input
      "updated_utc": str, "updated_by": str,    # set here on save, ignored in input
      "general": {"arm_hours": num|null},       # >0 ≤168; null = arms never expire
+                                               # (arms mode only; the DAQ's grant has no expiry)
      "heaters": {
        "zones": {"top"|"bottom"|"nozzle": {
           "setpoint_min_k": num|null, "setpoint_max_k": num|null,   # both or neither; 0<min<max≤400
@@ -32,7 +33,17 @@ rejected, numbers finite int/float and never bool)::
           "may_set_auto_open": bool, "may_disarm_auto_close": bool}}},
      "pneumatic": {"valves": {"ballast"|"pump"|"bottle": {"may_open": bool, "may_close": bool}},
                    "forbid_open_together": [[valve, valve], ...],   # two different valves
-                   "min_interval_s": num}}                          # ≥2
+                   "min_interval_s": num},                          # ≥2
+     "turbo": {"pumps": {"ghs"|"outer": {
+          "may_start": bool,                    # mode on
+          "may_stop": bool,                     # mode off
+          "may_set_mode": bool,                 # mode local: hand back to its stand (with X1
+                                                # empty the pump then stops ~10 s later)
+          "min_interval_s": num}}}}             # ≥10 s between AI commands to that pump
+
+A version-2 file (before the turbo group, 2026-12-20) still loads: it is
+migrated in memory with every turbo rail unset, and the next save writes
+version 3.  Input from the editor must be version 3.
 
 Heater rails are keyed by *software* zone name, and those names are about to
 be re-pointed (branch claude/swap-top-bottom).  Each save therefore stores the
@@ -55,13 +66,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .zones import CHANNELS, VALVES, VESSELS, ZONES
+from .zones import CHANNELS, TURBOS, VALVES, VESSELS, ZONES
 
 log = logging.getLogger(__name__)
 
-RAILS_VERSION = 2
+RAILS_VERSION = 3
+#: Stored versions that still load (migrated in memory).
+MIGRATES_FROM = (2,)
 
-CONTENT_KEYS = ("general", "heaters", "ln2", "pneumatic")
+CONTENT_KEYS = ("general", "heaters", "ln2", "pneumatic", "turbo")
 META_KEYS = ("revision", "zone_fingerprints", "updated_utc", "updated_by")
 PV_SOURCES = ("cube", "clamp")
 
@@ -73,6 +86,8 @@ _SUPPLY_UNSET = {"voltage_min_v": None, "voltage_max_v": None,
 _VESSEL_UNSET = {"may_operate": False, "max_open_minutes": None,
                  "may_set_auto_open": False, "may_disarm_auto_close": False}
 _VALVE_UNSET = {"may_open": False, "may_close": False}
+_TURBO_UNSET = {"may_start": False, "may_stop": False, "may_set_mode": False,
+                "min_interval_s": 60}
 
 #: Nothing writable.  Treat as read-only; use :func:`default_rails` for a copy.
 DEFAULT_RAILS: Dict[str, Any] = {
@@ -90,6 +105,7 @@ DEFAULT_RAILS: Dict[str, Any] = {
         "forbid_open_together": [],
         "min_interval_s": 10,
     },
+    "turbo": {"pumps": {p: copy.deepcopy(_TURBO_UNSET) for p in TURBOS}},
 }
 
 
@@ -99,6 +115,22 @@ def default_rails() -> Dict[str, Any]:
 
 def unset_zone_rails() -> Dict[str, Any]:
     return copy.deepcopy(_ZONE_UNSET)
+
+
+def migrate(doc: Any) -> Tuple[Any, Optional[int]]:
+    """A stored document of an older version brought up to
+    :data:`RAILS_VERSION` (a copy), and the version it came from; anything
+    else is returned as it is with None."""
+    if not isinstance(doc, dict):
+        return doc, None
+    v = doc.get("version")
+    if isinstance(v, bool) or v not in MIGRATES_FROM:
+        return doc, None
+    out = copy.deepcopy(doc)
+    if v == 2 and "turbo" not in out:
+        out["turbo"] = copy.deepcopy(DEFAULT_RAILS["turbo"])
+    out["version"] = RAILS_VERSION
+    return out, v
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -313,6 +345,24 @@ def validate_rails(doc: Any, stored: bool = False) -> List[str]:
                 _check_forbid_pairs(pn["forbid_open_together"], errs)
             _check_num(pn, "min_interval_s", "pneumatic", errs, nullable=False, ge=2,
                        rule="≥ 2 s")
+
+    # turbo
+    if "turbo" in top:
+        tb = _check_obj(top["turbo"], "turbo", ("pumps",), errs)
+        if tb is not None and "pumps" in tb:
+            pumps = _check_obj(tb["pumps"], "turbo.pumps", TURBOS, errs)
+            for pmp in TURBOS if pumps is not None else ():
+                if pmp not in pumps:
+                    continue
+                p = f"turbo.pumps.{pmp}"
+                tr = _check_obj(pumps[pmp], p, tuple(_TURBO_UNSET), errs)
+                if tr is None:
+                    continue
+                _check_bool(tr, "may_start", p, errs)
+                _check_bool(tr, "may_stop", p, errs)
+                _check_bool(tr, "may_set_mode", p, errs)
+                _check_num(tr, "min_interval_s", p, errs, nullable=False, ge=10, le=86400,
+                           rule="≥ 10 s and ≤ 1 day")
     return errs
 
 
@@ -482,6 +532,7 @@ class RailsStore:
             except ValueError as e:
                 self._fail(f"not JSON: {e}", revision=0)
                 return
+            doc, migrated = migrate(doc)
             errs = validate_rails(doc, stored=True)
             if errs:
                 rev = doc.get("revision") if isinstance(doc, dict) else None
@@ -490,6 +541,11 @@ class RailsStore:
                 self._fail("; ".join(errs[:5]) + more, revision=rev)
                 return
             self._set(doc, None, check_fingerprints=True)
+            if migrated is not None:
+                log.warning("Rails revision %d in %s is version %d: migrated in memory to "
+                            "version %d (every turbo rail unset); the next save writes "
+                            "version %d", self.revision, self.path, migrated, RAILS_VERSION,
+                            RAILS_VERSION)
             log.info("Rails revision %d loaded from %s (updated %s by %s)%s", self.revision,
                      self.path, doc.get("updated_utc"), doc.get("updated_by"),
                      f"; STALE zones {self._stale} — zone names changed since these rails "
@@ -527,6 +583,10 @@ class RailsStore:
     def valve(self, valve: str) -> Dict[str, Any]:
         with self._lock:
             return copy.deepcopy(self._effective["pneumatic"]["valves"][valve])
+
+    def turbo(self, pump: str) -> Dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._effective["turbo"]["pumps"][pump])
 
     def pneumatic(self) -> Dict[str, Any]:
         """``{"forbid_open_together": [...], "min_interval_s": n}`` (effective)."""

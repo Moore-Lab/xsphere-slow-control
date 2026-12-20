@@ -96,7 +96,7 @@ def test_settings_from_env():
 
 
 def test_service_takes_the_grace_from_its_settings(tmp_path):
-    svc = Service(Settings(state_dir=tmp_path, level_stale_grace_s=45), LoopbackTransport(),
+    svc = Service(Settings(state_dir=tmp_path, level_stale_grace_s=45, instrument_mode="arms"), LoopbackTransport(),
                   clock=Clock(), history=None)
     assert svc.supervisor.level_stale_grace_s == 45.0
     st = svc.status_payload()
@@ -405,7 +405,10 @@ def test_the_10_30_dropout_disarmed_the_heaters_without_a_grace(no_grace_rig, mo
     assert 60 < tl.disarmed_at - LAST <= 75
     assert rig.svc.arms.last_disarm("heaters")["reason"] == \
         "slowcontrol interlocks turned not-ok (level_stale/ballast, level_stale/primary_xe)"
-    assert rig.svc.arms.armed_groups() == ["ln2"]
+    # Since 2026-12-20 that is a suspension: the ESP32 came back within the
+    # restore window, so the heaters came back by themselves.
+    assert rig.svc.arms.armed_groups() == ["heaters", "ln2"]
+    assert "restore" in [e["kind"] for e in rig.svc.audit.recent(500)]
 
 
 @pytest.mark.parametrize("phase", [0, 5, 10, 14])

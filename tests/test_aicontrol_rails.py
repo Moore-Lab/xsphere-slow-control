@@ -320,10 +320,10 @@ def test_forbid_pairs_must_be_two_distinct_known_valves(value, expect):
     assert any(expect in e for e in errs), errs
 
 
-@pytest.mark.parametrize("value", [1, "2", True, 2.0, 3, None])
-def test_version_must_be_2(value):
+@pytest.mark.parametrize("value", [1, "3", True, 3.0, 2, 4, None])
+def test_version_must_be_3(value):
     errs = errors_for(("version",), value)
-    assert any(e.startswith("rails.version: must be 2") for e in errs), errs
+    assert any(e.startswith("rails.version: must be 3") for e in errs), errs
 
 
 @pytest.mark.parametrize("value", [True, -1, 1.5, "3"])

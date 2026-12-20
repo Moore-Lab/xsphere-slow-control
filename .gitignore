@@ -33,6 +33,9 @@ slowcontrol/pid_rescue.json.tmp
 aicontrol/rails.json*
 aicontrol/audit.jsonl*
 aicontrol/runtime.json*
+aicontrol/continuity.json*
+# The Instrument On/Off shared secret belongs in ~/.xsphere, never in the repo.
+*.secret
 # A test instance's own state (python -m aicontrol without the unit's environment).
 aicontrol/test-state/
 

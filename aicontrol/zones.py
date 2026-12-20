@@ -40,6 +40,29 @@ VALVES = ("ballast", "pump", "bottle")            # pneumatic gas valves
 PNEUMATIC_GATE_TOPIC = "xsphere/status/pneumatic_control"
 PNEUMATIC_GATE_STATE = "pneumatic_control_enabled"
 
+#: The TURBOVAC pumps (slowcontrol/drivers/turbovac.py, turbovac.pumps in
+#: config.yaml): ghs = gas handling system + science chamber, outer = the
+#: outer vacuum.
+TURBOS = ("ghs", "outer")
+#: Their human lock ("enable turbo control" on the Control page): the AI only
+#: reads it.
+TURBO_GATE_TOPIC = "xsphere/status/turbo_control"
+TURBO_GATE_STATE = "turbo_control_enabled"
+#: The modes a pump takes on xsphere/commands/turbo/<pump>/mode.
+TURBO_MODES = ("on", "off", "local")
+
+
+def turbo_status_topic(pump: str) -> str:
+    return f"xsphere/status/turbo/{pump}"
+
+
+def turbo_sensor_topic(pump: str) -> str:
+    return f"xsphere/sensors/turbo/{pump}"
+
+
+def turbo_command_topic(pump: str) -> str:
+    return f"xsphere/commands/turbo/{pump}/mode"
+
 #: HARDWARE FACT (Lucas, cryostat test 2026-10-15): where each sensor really
 #: sits.  Physically TOP = clamp PLC RTD6 & cube LabJack RTD3; physically
 #: BOTTOM = clamp PLC RTD5 & cube LabJack RTD2; the nozzle region = LabJack RTD1.

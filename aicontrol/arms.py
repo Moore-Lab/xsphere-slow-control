@@ -1,31 +1,58 @@
 """
-Arms, the auto-disarm supervisor, LN2 open timers and heater ramps.
+Who may write what: arms or the DAQ's grant, automatic suspensions, the
+supervisor, LN2 open timers and heater ramps.
 
-**Arms.**  Three groups — heaters, ln2, pneumatic — each armed by a human on
-the Control page (MQTT ``<cmd_prefix>/arm``).  Every group starts disarmed at
-every service start and nothing about an arm is ever written to disk, the
-same as the PLC's pneumatic and turbo gates.  :meth:`ArmState.is_armed` is a
-plain read of two values (the flag and the expiry time) with no lock, so the
-action pipeline can re-check it immediately before every single publish and a
-disarm arriving on the MQTT thread is never queued behind a write that is
-waiting for a confirmation.
+**Two modes** (``XSPHERE_AICONTROL_INSTRUMENT_MODE``):
 
-**Supervisor.**  Disarms by itself — it never arms — whenever the conditions
-the human armed under no longer hold:
+* ``grant`` (the default since 2026-12-20): a group is granted while the DAQ's
+  signed grant (aicontrol/instrument.py) was trusted within its ``valid_s``,
+  says ``on`` and has the group's box ticked.  There are no arm buttons; the
+  Control page's arm command is refused, and its disarm becomes a suspension a
+  person must undo.  No trusted grant for less than ``grant_grace_s`` refuses
+  writes and *pauses* heater ramps; past it, or when a trusted grant says off
+  or unticked, AI control is torn down (ramps stop).
+* ``arms`` (the fallback): four groups armed by a human on the Control page
+  (MQTT ``<cmd_prefix>/arm``), each arm lasting ``general.arm_hours``.  Every
+  group starts disarmed at every service start and no arm is ever written to
+  disk, like the PLC's pneumatic and turbo gates.
 
-* all groups: the arm expires (``general.arm_hours``); this service
-  reconnects to the broker (a disarm sent while we were away would otherwise
-  be lost: there is no persistent session); slowcontrol restarts (heartbeat
-  ``uptime_s`` went down, or ``service_alive`` came back) — a restart clears
-  the PID expressions and the PV interlock drops every setpoint to 3 K, and an
-  armed AI should not "restore" setpoints into that; the snapshot is older
-  than 30 s;
+The groups are heaters, ln2, pneumatic and turbo.  :meth:`ArmState.is_armed`
+("in force") is a plain read with no lock, so the action pipeline can re-check
+it immediately before every single publish and a change arriving on another
+thread is never queued behind a write waiting for its confirmation.
+
+**Suspensions** (both modes; Lucas, 2026-12-19: "restore after short
+outages").  Every automatic disarm *suspends* the groups that were granted or
+armed: writes are refused and running ramps stop, as a disarm always did.  A
+suspension undoes itself once everything the group depends on has been healthy
+for :data:`RESTORE_SETTLE_S` — if that began within ``restore_window_s`` of
+the suspension.  Past the window it *latches*: a person must act — **resume**
+on the Control page (signed in with a DAQ account), untick and re-tick the box
+on the DAQ (or turn the instrument off and on), or in arms mode re-arm.  Some
+causes latch at once: the LN2 auto-close firing, and a person's "stop AI
+control" on the Control page.  In grant mode a service that was down longer
+than the window (``alive_ts`` in ``continuity.json``) starts with every group
+latched.  Suspensions are persisted in ``continuity.json`` so a crash loop
+cannot clear one.
+
+**Supervisor.**  Suspends by itself — it never grants — whenever the
+conditions a group was granted under no longer hold:
+
+* all groups: this service reconnects to the broker (a command sent while we
+  were away would otherwise be lost: there is no persistent session);
+  slowcontrol restarts (heartbeat ``uptime_s`` went down, or
+  ``service_alive`` came back) — a restart clears the PID expressions and the
+  PV interlock drops every setpoint to 3 K; the snapshot is older than 30 s;
 * heaters: the PV interlock trips (``tripped`` false → true on a live
   message), or ``xsphere/status/interlocks`` turns not-ok (for the GHS
-  ESP32's two level rules only after the level-stale grace, below).
+  ESP32's two level rules only after the level-stale grace, below) — that
+  includes ``pid_saturated/<zone>``;
+* ln2: the LN2 auto-close fired (latched at once);
+* arms mode only: an arm expires (a plain disarm, as before).
 
-Each automatic disarm is audited (kind ``auto_disarm``), counted and shown as
-the group's ``last_disarm``.
+Each automatic suspension is audited (kind ``auto_disarm``), counted and shown
+as the group's ``last_disarm``; restores (``restore``) and latches (``latch``)
+are audited too.
 
 **Level-stale grace.**  The GHS Wi-Fi ESP32 drops off for tens of seconds to
 minutes several times a day, and interlocks.py raises ``level_stale/ballast``
@@ -34,32 +61,34 @@ guard the ballast and primary Xe fills, not the heaters.  With
 ``level_stale_grace_s`` > 0 (``XSPHERE_AICONTROL_LEVEL_STALE_GRACE_S``,
 default ``config.DEFAULT_LEVEL_STALE_GRACE_S``; 0 disarms at once as before),
 a not-ok made only of those rules (:data:`GRACE_RULES`) *holds* the heaters
-instead: the arm stays, every AI heater write is refused (and a running ramp
-stops), and the heaters disarm only if the rules are still active when the
-grace runs out.  Interlocks ok again ends the hold; any other rule disarms at
-once, as it always has.  The hold is audited (kind ``heater_hold``) while the
-heaters are armed.
+instead: the group stays, every AI heater write is refused (and a running ramp
+stops), and the heaters are suspended only if the rules are still active when
+the grace runs out.  Interlocks ok again ends the hold; any other rule
+suspends at once, as it always has.  The hold is audited (kind
+``heater_hold``) while the heaters are in force.
 
 **LN2 open timers.**  When the AI opens a fill valve, the open time and a
 deadline ``max_open_minutes`` later are persisted in ``runtime.json`` (before
 the open is published).  At the deadline, if a live status shows the valve
 still open (state or desired 1), the supervisor turns ``auto_open`` off and
 closes the valve — the service's own safety action, done even while ln2 is
-disarmed — audits it and disarms ln2.  It never acts on an unknown state (no
-live status: it waits, and audits once if that lasts a minute).  A "closed"
-status clears the timer only once the AI's open has been seen, or at the
-deadline: the open may still be queued in slowcontrol.  The PLC ladder's fill
-timer only runs with auto-close armed and the Python autovalve is disabled,
-so this is the backstop for a valve the AI opened.  Timers are reloaded at
-start, so a restarted service still closes.  Deadlines and arm expiry run on
-the monotonic clock, so a step of the system clock cannot stretch them.
+not in force — audits it and suspends ln2 (latched).  It never acts on an
+unknown state (no live status: it waits, and audits once if that lasts a
+minute).  A "closed" status clears the timer only once the AI's open has been
+seen, or at the deadline: the open may still be queued in slowcontrol.  The
+PLC ladder's fill timer only runs with auto-close armed and the Python
+autovalve is disabled, so this is the backstop for a valve the AI opened.
+Timers are reloaded at start, so a restarted service still closes.  Deadlines,
+arm expiry and suspensions run on the monotonic clock, so a step of the system
+clock cannot stretch them.
 
 **Heater ramps.**  :class:`Ramps` holds in-memory ramp entries and runs a
 thread that every 10 s asks the action layer (``Actions.ramp_step``) to move
 each zone one step.  The step goes through the same validated setpoint path as
-``set_heater_setpoints``; any refusal stops the ramp, and so do a heaters
-disarm, an external change of the setpoint, reaching the target, a
-``stop_heater_ramp`` call or a direct AI setpoint for that zone.
+``set_heater_setpoints``; any refusal stops the ramp, and so do the heaters
+leaving "in force" (other than a short grant gap, which pauses it), an
+external change of the setpoint, reaching the target, a ``stop_heater_ramp``
+call or a direct AI setpoint for that zone.
 """
 
 from __future__ import annotations
@@ -79,10 +108,16 @@ from .zones import VESSELS
 
 log = logging.getLogger(__name__)
 
-GROUPS = ("heaters", "ln2", "pneumatic")
+GROUPS = ("heaters", "ln2", "pneumatic", "turbo")
 #: Sentence subjects for refusals ("Heaters are not armed …").
-GROUP_NAMES = {"heaters": "Heaters", "ln2": "LN2 valves", "pneumatic": "Pneumatic valves"}
+GROUP_NAMES = {"heaters": "Heaters", "ln2": "LN2 valves", "pneumatic": "Pneumatic valves",
+               "turbo": "Turbo pumps"}
+#: The labels of the boxes on the DAQ's Instrument page.
+GROUP_LABELS = {"heaters": "Heaters", "ln2": "LN2 valves", "pneumatic": "Pneumatic gas valves",
+                "turbo": "Turbo pumps"}
 CONTROL_PAGE = "http://xbox-pi:8088/control"
+DEFAULT_INSTRUMENT_PAGE = "http://192.168.8.198:8000/instrument/"
+MODES = ("grant", "arms")
 
 HEARTBEAT_TOPIC = "xsphere/status/service/heartbeat"
 PV_INTERLOCK_TOPIC = "xsphere/status/pv_interlock"
@@ -94,8 +129,11 @@ INTERLOCKS_TOPIC = "xsphere/status/interlocks"
 #: driver and is not in here.
 GRACE_RULES = frozenset({"level_stale/ballast", "level_stale/primary_xe"})
 
-#: Snapshot older than this disarms everything.
+#: Snapshot older than this suspends everything.
 SNAPSHOT_DISARM_AGE_S = 30.0
+#: No snapshot at all suspends only after the service has been up this long
+#: (the retained one normally arrives within a second of connecting).
+STARTUP_SNAPSHOT_GRACE_S = 30.0
 #: A valve status is "live" when delivered (not as a retained replay) this recently.
 LIVE_STATUS_S = 3.0
 #: Re-send the auto-close while a valve stays open past its deadline.
@@ -106,6 +144,16 @@ UNKNOWN_STATUS_NOTE_S = 60.0
 #: AI-provided text is cut to this many characters in the service log (the
 #: audit keeps all of it).
 LOG_TEXT_MAX = 200
+#: A suspension undoes itself only after everything has been healthy this long.
+RESTORE_SETTLE_S = 10.0
+#: Health for a restore: the snapshot at most this old …
+HEALTHY_SNAPSHOT_S = 5.0
+#: … and slowcontrol's interlocks summary (every 15 s) delivered this recently.
+HEALTHY_INTERLOCKS_S = 45.0
+#: How often the service notes in continuity.json that it is alive.
+ALIVE_EVERY_S = 30.0
+#: Reasons kept per suspension.
+MAX_REASONS = 6
 
 
 def utc_iso(ts: Optional[float]) -> Optional[str]:
@@ -138,20 +186,46 @@ def _is_number(x: Any) -> bool:
         return False
 
 
+def _dur(seconds: float) -> str:
+    s = max(0.0, float(seconds))
+    if s < 120:
+        return f"{s:.0f} s"
+    if s < 7200:
+        return f"{s / 60:.0f} min"
+    return f"{s / 3600:.1f} h"
+
+
 # ──────────────────────────────────────────────────────────────────────────
 # ArmState
 # ──────────────────────────────────────────────────────────────────────────
 
 class ArmState:
-    """Who may write what right now.  Never persisted; all off at start."""
+    """Who may write what right now: the arms or the DAQ's grant, minus the
+    suspensions.  Arms are never persisted (all off at start); suspensions
+    are, in ``continuity.json``.
+
+    ``is_armed(g)`` means "in force": an AI write to ``g`` may go ahead as far
+    as permission goes (the rails and the preconditions still apply).
+    """
 
     def __init__(self, rails, audit=None, *, clock: Callable[[], float] = time.time,
-                 mono: Optional[Callable[[], float]] = None):
+                 mono: Optional[Callable[[], float]] = None, mode: str = "arms",
+                 grant=None, restore_window_s: float = 0.0,
+                 continuity_path=None, instrument_page: str = DEFAULT_INSTRUMENT_PAGE):
+        if mode not in MODES:
+            raise ValueError(f"unknown mode {mode!r}")
+        if mode == "grant" and grant is None:
+            raise ValueError("grant mode needs a GrantState")
         self._rails = rails
         self._audit = audit
         self._clock = clock
         self._mono = mono if mono is not None else default_mono(clock)
-        self._lock = threading.Lock()            # bookkeeping only, never held while waiting
+        self.mode = mode
+        self._grant = grant
+        self.restore_window_s = float(restore_window_s)
+        self.continuity_path = Path(continuity_path) if continuity_path else None
+        self.instrument_page = instrument_page
+        self._lock = threading.RLock()           # bookkeeping only, never held while waiting
         # Read without the lock by is_armed(): single dict lookups are atomic.
         # Expiry is kept on the monotonic clock (arms are never persisted);
         # the wall-clock time is for display only.
@@ -159,17 +233,53 @@ class ArmState:
         self._expires: Dict[str, Optional[float]] = {g: None for g in GROUPS}
         self._info: Dict[str, dict] = {g: {"since_utc": None, "expires_utc": None, "by": None,
                                            "last_disarm": None} for g in GROUPS}
+        # group → {since_mono, since_ts, since_utc, reasons, restorable, latched,
+        #          healthy_since, latched_utc} while suspended, else None.
+        self._susp: Dict[str, Optional[dict]] = {g: None for g in GROUPS}
+        # The last state refresh() saw: "in_force" | "paused" | "off".
+        self._state: Dict[str, str] = {g: "off" for g in GROUPS}
+        self._in_force_since: Dict[str, Optional[str]] = {g: None for g in GROUPS}
         self._listeners: List[Callable[[str, bool, Optional[str]], None]] = []
+        self._change_listeners: List[Callable[[], None]] = []
         self.auto_disarms = 0
+        self._last_alive_write: Optional[float] = None
+
+    @property
+    def grant(self):
+        return self._grant
+
+    @property
+    def grant_mode(self) -> bool:
+        return self.mode == "grant"
 
     # reading -------------------------------------------------------------
 
-    def is_armed(self, group: str) -> bool:
-        """True while ``group`` is armed and its arm has not expired.  No locks."""
+    def _base(self, group: str) -> bool:
+        """Granted (grant mode) or armed and not expired (arms mode)."""
+        if self.mode == "grant":
+            return self._grant.allows(group)
         if not self._flags.get(group, False):
             return False
         exp = self._expires.get(group)
         return exp is None or self._mono() < exp
+
+    def wanted(self, group: str) -> bool:
+        """A person currently means ``group`` to be usable: armed, or granted
+        by the last trusted grant with the grace not run out."""
+        if self.mode == "grant":
+            return self._grant.wanted(group)
+        return self._base(group)
+
+    def is_armed(self, group: str) -> bool:
+        """True while ``group`` is in force.  No locks."""
+        return group in self._susp and self._susp[group] is None and self._base(group)
+
+    def paused(self, group: str) -> bool:
+        """Grant mode, a gap shorter than the grace: the last trusted grant
+        allows ``group`` but is no longer fresh.  Writes are refused; running
+        ramps wait instead of stopping."""
+        return (self.mode == "grant" and self._susp.get(group) is None
+                and self._grant.wanted(group) and not self._grant.allows(group))
 
     def armed_groups(self) -> List[str]:
         return [g for g in GROUPS if self.is_armed(g)]
@@ -180,7 +290,7 @@ class ArmState:
         return self._rails.arm_hours
 
     def expired_groups(self) -> List[str]:
-        """Groups still flagged armed whose expiry time has passed."""
+        """Arms mode: groups still flagged armed whose expiry time has passed."""
         now = self._mono()
         return [g for g in GROUPS
                 if self._flags[g] and self._expires[g] is not None and now >= self._expires[g]]
@@ -190,34 +300,177 @@ class ArmState:
             ld = self._info[group]["last_disarm"]
             return dict(ld) if ld else None
 
+    def suspension(self, group: str) -> Optional[dict]:
+        """``{since_utc, reasons, latched, restore_by_utc}`` while suspended, else None."""
+        with self._lock:
+            s = self._susp.get(group)
+            if s is None:
+                return None
+            return {"since_utc": s["since_utc"], "reasons": list(s["reasons"]),
+                    "latched": s["latched"], "latched_utc": s.get("latched_utc"),
+                    "restore_by_utc": (None if s["latched"] else
+                                       utc_iso(s["since_ts"] + self.restore_window_s))}
+
+    def suspended_groups(self) -> List[str]:
+        return [g for g in GROUPS if self._susp.get(g) is not None]
+
     def snapshot(self) -> Dict[str, dict]:
-        """``{group: {armed, since_utc, expires_utc, by, last_disarm}}`` for the status."""
+        """Per group: ``{armed (= in force), in_force, paused, since_utc,
+        expires_utc, by, last_disarm, suspended, why}`` for the status."""
         out = {}
         with self._lock:
             info = copy.deepcopy(self._info)
+            since = dict(self._in_force_since)
+        cur = self._grant.current() if self._grant is not None else None
         for g in GROUPS:
             armed = self.is_armed(g)
-            out[g] = {"armed": armed,
-                      "since_utc": info[g]["since_utc"] if armed else None,
-                      "expires_utc": info[g]["expires_utc"] if armed else None,
-                      "by": info[g]["by"] if armed else None,
-                      "last_disarm": info[g]["last_disarm"]}
+            if self.mode == "grant":
+                by = cur.get("by") if armed and cur else None
+                since_utc, expires = (since[g] if armed else None), None
+            else:
+                by = info[g]["by"] if armed else None
+                since_utc = info[g]["since_utc"] if armed else None
+                expires = info[g]["expires_utc"] if armed else None
+            out[g] = {"armed": armed, "in_force": armed, "paused": self.paused(g),
+                      "since_utc": since_utc, "expires_utc": expires, "by": by,
+                      "last_disarm": info[g]["last_disarm"],
+                      "suspended": self.suspension(g), "why": self.why(g)}
         return out
 
+    # explaining ------------------------------------------------------------
+
+    def _suspension_text(self, group: str, s: dict) -> str:
+        reasons = "; ".join(s["reasons"]) or "no reason recorded"
+        if s["latched"]:
+            how = (f"re-arm it on the Control page ({CONTROL_PAGE})" if self.mode == "arms" else
+                   f"a person must resume it on the Control page ({CONTROL_PAGE}, signed in with "
+                   f"a DAQ account) or untick and re-tick “{GROUP_LABELS[group]}” on the DAQ")
+            return f"suspended since {s['since_utc']} ({reasons}) — {how}"
+        return (f"suspended since {s['since_utc']} ({reasons}) — it comes back by itself if "
+                f"everything is healthy again by "
+                f"{utc_iso(s['since_ts'] + self.restore_window_s)}")
+
+    def why(self, group: str) -> Optional[str]:
+        """Why ``group`` is not in force (None when it is)."""
+        if self.is_armed(group):
+            return None
+        s = self._susp.get(group)
+        if s is not None:
+            return self._suspension_text(group, s)
+        if self.mode == "arms":
+            if self._flags.get(group) and group in self.expired_groups():
+                return "the arm expired"
+            return "not armed on the Control page"
+        gs = self._grant
+        cur = gs.current()
+        if cur is None:
+            p = gs.last_problem
+            return ("no trusted grant from the DAQ yet"
+                    + (f": {p['text']}" if p else " (its first poll has not answered)"))
+        if not gs.fresh():
+            age = gs.age_mono() or 0.0
+            p = gs.last_problem
+            text = (f"no fresh grant from the DAQ: the last trusted one arrived {_dur(age)} ago "
+                    f"(valid {float(cur['valid_s']):g} s)")
+            if p:
+                text += f"; {p['text']}"
+            if gs.wanted(group):
+                text += f"; running ramps are paused and stop at {gs.teardown_at_utc()}"
+            return text
+        if cur["on"] is not True:
+            return "the instrument is OFF on the DAQ"
+        if cur["slow"].get(group) is not True:
+            return f"“{GROUP_LABELS[group]}” is not ticked on the DAQ's Instrument page"
+        return "not in force"                    # not reached: allows() held
+
+    def overall_why(self) -> str:
+        """One sentence for everything not in force; a reason every group
+        shares (instrument off, no fresh grant) is said once."""
+        missing = [(g, self.why(g)) for g in GROUPS]
+        missing = [(g, w) for g, w in missing if w]
+        if not missing:
+            return "every group is in force"
+        paused = "; running ramps are paused and stop at "
+        if len(missing) == len(GROUPS) and len({w.split(paused)[0] for _g, w in missing}) == 1:
+            return max((w for _g, w in missing), key=len)
+        return "; ".join(f"{g}: {w}" for g, w in missing)
+
     def not_armed_text(self, group: str) -> str:
-        """The refusal sentence for a write to a disarmed group."""
-        text = (f"{GROUP_NAMES.get(group, group)} are not armed for AI control. Ask Lucas to "
-                f"arm them on the Control page ({CONTROL_PAGE}).")
-        ld = self.last_disarm(group)
-        if ld and ld.get("reason"):
-            text += f" Last disarmed {ld.get('utc')}: {ld['reason']}."
-        return text
+        """The refusal sentence for a write to a group that is not in force."""
+        name = GROUP_NAMES.get(group, group)
+        label = GROUP_LABELS.get(group, group)
+        s = self._susp.get(group)
+        if self.mode == "arms":
+            if s is not None:
+                return (f"{name}: AI control is {self._suspension_text(group, s)}.")
+            text = (f"{name} are not armed for AI control. Ask Lucas to arm them on the Control "
+                    f"page ({CONTROL_PAGE}).")
+            ld = self.last_disarm(group)
+            if ld and ld.get("reason"):
+                text += f" Last disarmed {ld.get('utc')}: {ld['reason']}."
+            return text
+        why = self.why(group) or "not in force"
+        cur = self._grant.current()
+        if s is not None:
+            action = ("" if not s["latched"] else
+                      " Ask a person to do that; do not retry before.")
+        elif cur is None or not self._grant.fresh():
+            action = (" Nothing you can do changes this: tell a person that the DAQ's signed "
+                      "grant is not reaching the Pi.")
+        elif cur["on"] is not True:
+            action = (f" Ask a person to turn the instrument ON on the DAQ's Instrument page "
+                      f"({self.instrument_page}); only someone signed in there can.")
+        else:
+            action = (f" Ask a person to tick “{label}” on the DAQ's Instrument page "
+                      f"({self.instrument_page}).")
+        return f"{name}: AI control is not in force — {why}.{action}"
+
+    def instrument_view(self) -> dict:
+        """The ``instrument`` object of the status, ``GET /api/v1/instrument``
+        and the AI's reads."""
+        gv = self._grant.view() if self._grant is not None else None
+        in_force = {g: self.is_armed(g) for g in GROUPS}
+        groups = {g: {"in_force": in_force[g], "paused": self.paused(g), "why": self.why(g),
+                      "suspended": self.suspension(g)} for g in GROUPS}
+        if self.mode == "grant":
+            available = bool(gv) and gv["secret"] == "ok"
+            why = self.overall_why()
+        else:
+            available = True
+            why = ("aicontrol is in arms mode (the fallback): the Control page's arm buttons "
+                   "decide, not the DAQ's boxes; " + self.overall_why())
+        return {
+            "available": available,
+            "mode": self.mode,
+            "on": gv["on"] if gv else None,
+            "grant_age_s": gv["grant_age_s"] if gv else None,
+            "seq": gv["seq"] if gv else None,
+            "by": gv["by"] if gv else None,
+            "since_utc": gv["since_utc"] if gv else None,
+            "in_force": in_force,
+            "why": why,
+            "groups": groups,
+            "fresh": gv["fresh"] if gv else None,
+            "valid_s": gv["valid_s"] if gv else None,
+            "teardown_at_utc": gv["teardown_at_utc"] if gv else None,
+            "last_problem": gv["last_problem"] if gv else None,
+            "secret": gv["secret"] if gv else None,
+            "grace_s": self._grant.grace_s if self._grant is not None else None,
+            "restore_window_s": self.restore_window_s,
+            "instrument_page": self.instrument_page,
+        }
 
     # listeners -----------------------------------------------------------
 
     def add_listener(self, fn: Callable[[str, bool, Optional[str]], None]) -> None:
-        """``fn(group, armed, reason)`` after every arm / disarm (any thread)."""
+        """``fn(group, in_force, reason)`` when a group comes into force
+        (True) or is torn down (False: ramps stop).  A short grant gap is not
+        a tear-down: it only pauses.  Any thread."""
         self._listeners.append(fn)
+
+    def add_change_listener(self, fn: Callable[[], None]) -> None:
+        """``fn()`` after anything that may change what the status shows."""
+        self._change_listeners.append(fn)
 
     def _notify(self, group: str, armed: bool, reason: Optional[str]) -> None:
         for fn in list(self._listeners):
@@ -226,11 +479,59 @@ class ArmState:
             except Exception:
                 log.exception("Error in arm listener")
 
-    # changing ------------------------------------------------------------
+    def _notify_change(self) -> None:
+        for fn in list(self._change_listeners):
+            try:
+                fn()
+            except Exception:
+                log.exception("Error in arm change listener")
 
-    def arm(self, group: str, by: str = "unknown") -> None:
+    def refresh(self, reason: Optional[str] = None) -> None:
+        """Work out each group's state and tell the listeners what changed.
+        Called after every change here and by the supervisor every tick
+        (grant freshness and arm expiry change with time alone)."""
+        changes = []
+        now_utc = utc_iso(self._clock())
+        with self._lock:
+            for g in GROUPS:
+                st = "in_force" if self.is_armed(g) else ("paused" if self.paused(g) else "off")
+                prev = self._state[g]
+                if st != prev:
+                    self._state[g] = st
+                    if st == "in_force" and prev == "off":
+                        self._in_force_since[g] = now_utc
+                    elif st == "off":
+                        self._in_force_since[g] = None
+                    changes.append((g, prev, st))
+        for g, prev, st in changes:
+            if st == "in_force":
+                if prev == "paused":
+                    log.info("AI control: %s in force again (a fresh grant)", g)
+                else:
+                    log.warning("AI control: %s in force", g)
+                self._notify(g, True, None)
+            elif st == "off" and prev in ("in_force", "paused"):
+                why = reason or self.why(g) or "not in force"
+                log.warning("AI control: %s no longer in force — %s", g, log_text(why, 300))
+                self._notify(g, False, why)
+            elif st == "paused":
+                log.warning("AI control: %s paused — %s", g, log_text(self.why(g), 300))
+        self._notify_change()
+
+    # changing: arms mode ---------------------------------------------------
+
+    def arm(self, group: str, by: str = "unknown") -> bool:
+        """Arms mode: arm ``group`` (clears its suspension).  Refused in grant
+        mode, where the DAQ's boxes decide.  True when armed."""
         if group not in GROUPS:
             raise ValueError(f"unknown group {group!r}")
+        if self.mode == "grant":
+            detail = (f"arm of {group} by {by} ignored: aicontrol is in grant mode — the DAQ's "
+                      f"Instrument page ({self.instrument_page}) decides what the AI may use")
+            log.warning("AI control: %s", detail)
+            if self._audit is not None:
+                self._audit.record("arm", detail, by=by)
+            return False
         hours = self._rails.arm_hours
         now = self._clock()
         expires = now + float(hours) * 3600.0 if hours is not None else None
@@ -239,27 +540,68 @@ class ArmState:
             again = self._flags[group] and self.is_armed(group)
             self._expires[group] = expires_mono     # expiry before the flag
             self._info[group].update(since_utc=utc_iso(now), expires_utc=utc_iso(expires), by=by)
+            had = self._susp[group]
+            self._susp[group] = None
             self._flags[group] = True
         until = f"expires {utc_iso(expires)} ({hours:g} h)" if expires else "no time limit"
-        detail = f"{group} {'re-armed' if again else 'armed'} by {by} — {until}"
+        detail = (f"{group} {'re-armed' if again else 'armed'} by {by} — {until}"
+                  + (" (its suspension cleared)" if had else ""))
         log.warning("AI control: %s", detail)
         if self._audit is not None:
             self._audit.record("arm", detail, by=by)
-        self._notify(group, True, None)
+        if had:
+            self._save_continuity()
+        self.refresh()
+        return True
+
+    def expire(self, group: str) -> None:
+        """Arms mode: an arm ran out — a plain disarm, as before."""
+        with self._lock:
+            was = self._flags[group]
+            self._flags[group] = False
+            self._expires[group] = None
+            cleared = self._susp[group] is not None
+            self._susp[group] = None                # nothing armed: nothing to suspend
+            if was:
+                self._info[group]["last_disarm"] = {"reason": "the arm expired",
+                                                    "utc": utc_iso(self._clock())}
+                self.auto_disarms += 1
+        if was:
+            detail = f"{group} disarmed — the arm expired"
+            log.warning("AI control: %s", detail)
+            if self._audit is not None:
+                self._audit.record("auto_disarm", detail)
+            self.refresh("the arm expired")
+        if cleared:
+            self._save_continuity()
+
+    # changing: both modes ---------------------------------------------------
 
     def disarm(self, group: str, reason: str, *, by: Optional[str] = None,
-               auto: bool = False) -> bool:
-        """Disarm one group; True when it was armed (flagged) before."""
-        return bool(self._disarm([group], reason, by=by, auto=auto))
+               auto: bool = False, restorable: bool = True) -> bool:
+        """Take ``group`` away; True when it had been armed / granted.
 
-    def disarm_all(self, reason: str, *, by: Optional[str] = None, auto: bool = False) -> List[str]:
-        """Disarm every group; returns the groups that were armed."""
-        return self._disarm(list(GROUPS), reason, by=by, auto=auto)
+        ``auto``: the supervisor's own — a suspension that undoes itself
+        within the restore window when ``restorable``.  A person's disarm
+        clears the arm in arms mode; in grant mode it is a latched suspension
+        (the "stop AI control" button)."""
+        return bool(self._disarm([group], reason, by=by, auto=auto, restorable=restorable))
 
-    def _disarm(self, groups: List[str], reason: str, *, by: Optional[str],
-                auto: bool) -> List[str]:
+    def disarm_all(self, reason: str, *, by: Optional[str] = None, auto: bool = False,
+                   restorable: bool = True) -> List[str]:
+        """Take every group away; returns the groups that had been armed / granted."""
+        return self._disarm(list(GROUPS), reason, by=by, auto=auto, restorable=restorable)
+
+    def _disarm(self, groups: List[str], reason: str, *, by: Optional[str], auto: bool,
+                restorable: bool) -> List[str]:
+        if not auto and self.mode == "arms":
+            return self._human_disarm(groups, reason, by=by)
+        return self._suspend(groups, reason, restorable=restorable and auto, by=by,
+                             kind="auto_disarm" if auto else "disarm", count=auto)
+
+    def _human_disarm(self, groups: List[str], reason: str, *, by: Optional[str]) -> List[str]:
         now_utc = utc_iso(self._clock())
-        changed = []
+        changed, cleared = [], []
         with self._lock:
             for g in groups:
                 if g not in GROUPS:
@@ -267,29 +609,267 @@ class ArmState:
                 was = self._flags[g]
                 self._flags[g] = False              # flag first, then the rest
                 self._expires[g] = None
+                if self._susp[g] is not None:
+                    self._susp[g] = None
+                    cleared.append(g)
                 if was:
                     changed.append(g)
                     self._info[g]["last_disarm"] = {"reason": reason, "utc": now_utc}
-            if changed and auto:
-                self.auto_disarms += 1
         if changed:
             detail = f"{', '.join(changed)} disarmed — {reason}"
             log.warning("AI control: %s", detail)
             if self._audit is not None:
-                self._audit.record("auto_disarm" if auto else "disarm", detail, by=by)
-            for g in changed:
-                self._notify(g, False, reason)
+                self._audit.record("disarm", detail, by=by)
         else:
             log.info("AI control: disarm (%s) of %s — nothing was armed", reason, ", ".join(groups))
+        if cleared:
+            self._save_continuity()
+        self.refresh(reason)
         return changed
+
+    def _suspend(self, groups: List[str], reason: str, *, restorable: bool,
+                 by: Optional[str] = None, kind: str = "auto_disarm", force: bool = False,
+                 count: bool = True) -> List[str]:
+        now, mono = self._clock(), self._mono()
+        latch = (not restorable) or self.restore_window_s <= 0
+        new, hardened = [], []
+        with self._lock:
+            for g in groups:
+                if g not in GROUPS:
+                    continue
+                if not force and not self.wanted(g):
+                    continue                         # nothing granted: nothing to take away
+                s = self._susp[g]
+                if s is None:
+                    self._susp[g] = {"since_mono": mono, "since_ts": now,
+                                     "since_utc": utc_iso(now), "reasons": [reason],
+                                     "restorable": not latch, "latched": latch,
+                                     "latched_utc": utc_iso(now) if latch else None,
+                                     "healthy_since": None}
+                    new.append(g)
+                else:
+                    if reason not in s["reasons"]:
+                        s["reasons"] = (s["reasons"] + [reason])[-MAX_REASONS:]
+                    if latch and not s["latched"]:
+                        s["latched"], s["restorable"] = True, False
+                        s["latched_utc"] = utc_iso(now)
+                        hardened.append(g)
+                self._info[g]["last_disarm"] = {"reason": reason, "utc": utc_iso(now)}
+            if new and count:
+                self.auto_disarms += 1
+        if not new and not hardened:
+            log.info("AI control: %s (%s) — nothing granted to suspend", log_text(reason, 300),
+                     ", ".join(groups))
+            return []
+        if latch:
+            how = ("re-arm to undo it" if self.mode == "arms" else
+                   "a person must resume it on the Control page (signed in with a DAQ account) "
+                   "or untick and re-tick it on the DAQ")
+        else:
+            how = (f"it comes back by itself if everything is healthy again by "
+                   f"{utc_iso(now + self.restore_window_s)}")
+        detail = f"{', '.join(new + hardened)} suspended — {reason}; {how}"
+        log.warning("AI control: %s", log_text(detail, 500))
+        if self._audit is not None:
+            self._audit.record(kind, detail, by=by)
+        self._save_continuity()
+        self.refresh(reason)
+        return new
+
+    def resume(self, groups: Optional[List[str]], by: str) -> List[str]:
+        """A signed-in person clears suspensions (None: every group)."""
+        wanted = list(GROUPS) if groups is None else [g for g in groups if g in GROUPS]
+        cleared = []
+        with self._lock:
+            for g in wanted:
+                if self._susp[g] is not None:
+                    self._susp[g] = None
+                    cleared.append(g)
+        if cleared:
+            detail = f"{', '.join(cleared)} resumed by {by}"
+            log.warning("AI control: %s", detail)
+            if self._audit is not None:
+                self._audit.record("resume", detail, by=by)
+            self._save_continuity()
+        self.refresh()
+        return cleared
+
+    def on_grant(self, prev: Optional[dict], new: dict) -> None:
+        """A trusted grant arrived: a group it no longer grants loses its
+        suspension (ticking it again is a person's new decision)."""
+        cleared = []
+        with self._lock:
+            for g in GROUPS:
+                if self._susp[g] is not None and (new["on"] is not True
+                                                  or new["slow"].get(g) is not True):
+                    self._susp[g] = None
+                    cleared.append(g)
+        if cleared:
+            detail = (f"suspension of {', '.join(cleared)} cleared: the DAQ no longer grants "
+                      f"{'them' if len(cleared) > 1 else 'it'} (seq {new['seq']}); granting "
+                      f"again is a person's new decision")
+            log.warning("AI control: %s", detail)
+            if self._audit is not None:
+                self._audit.record("resume", detail, by="the DAQ's grant")
+            self._save_continuity()
+        self.refresh()
+
+    def tick_suspensions(self, healthy: Callable[[str], bool]) -> None:
+        """Restore or latch the suspensions that are waiting (supervisor tick)."""
+        with self._lock:
+            waiting = [g for g in GROUPS
+                       if self._susp[g] is not None and not self._susp[g]["latched"]]
+        if not waiting:
+            return
+        health = {}
+        for g in waiting:
+            try:
+                health[g] = bool(healthy(g))
+            except Exception:
+                log.exception("Health check for %s failed", g)
+                health[g] = False
+        mono, now = self._mono(), self._clock()
+        window = self.restore_window_s
+        restored, latched = [], []
+        with self._lock:
+            for g in waiting:
+                s = self._susp[g]
+                if s is None or s["latched"]:
+                    continue
+                if health[g]:
+                    if s["healthy_since"] is None:
+                        s["healthy_since"] = mono
+                    if (s["healthy_since"] - s["since_mono"] <= window
+                            and mono - s["healthy_since"] >= RESTORE_SETTLE_S):
+                        self._susp[g] = None
+                        restored.append((g, s))
+                        continue
+                else:
+                    s["healthy_since"] = None
+                began = s["healthy_since"]
+                if mono - s["since_mono"] > window and (began is None
+                                                         or began - s["since_mono"] > window):
+                    s["latched"], s["restorable"] = True, False
+                    s["latched_utc"] = utc_iso(now)
+                    latched.append((g, s))
+        for g, s in restored:
+            detail = (f"{g} restored by itself after {_dur(mono - s['since_mono'])}: everything "
+                      f"it depends on has been healthy for {RESTORE_SETTLE_S:g} s (it was "
+                      f"suspended for: {'; '.join(s['reasons'])})")
+            log.warning("AI control: %s", log_text(detail, 500))
+            if self._audit is not None:
+                self._audit.record("restore", detail)
+        for g, s in latched:
+            how = ("re-arm it on the Control page" if self.mode == "arms" else
+                   "a person must now resume it on the Control page (signed in with a DAQ "
+                   "account) or untick and re-tick it on the DAQ")
+            detail = (f"{g}: not healthy again within the {window:g} s restore window (suspended "
+                      f"since {s['since_utc']} for: {'; '.join(s['reasons'])}) — {how}")
+            log.warning("AI control: %s", log_text(detail, 500))
+            if self._audit is not None:
+                self._audit.record("latch", detail)
+        if restored or latched:
+            self._save_continuity()
+            self.refresh()
+
+    # continuity.json ---------------------------------------------------------
+
+    def load_continuity(self) -> None:
+        """At start (grant mode): reload the suspensions, and latch every group
+        when the service was down longer than the restore window (or there is
+        no record of when it last ran).  Arms mode starts disarmed anyway."""
+        if self.mode != "grant" or self.continuity_path is None:
+            return
+        now, mono = self._clock(), self._mono()
+        doc: dict = {}
+        try:
+            doc = json.loads(self.continuity_path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                raise ValueError("not an object")
+        except FileNotFoundError:
+            doc = {}
+        except (OSError, ValueError) as e:
+            log.error("continuity.json unreadable (%s) — every group starts suspended", e)
+            doc = {"_broken": str(e)}
+        loaded = []
+        susp = doc.get("suspensions") if isinstance(doc.get("suspensions"), dict) else {}
+        with self._lock:
+            for g, s in susp.items():
+                if g not in GROUPS or not isinstance(s, dict) or not _is_number(s.get("since_ts")):
+                    continue
+                reasons = [str(r) for r in s.get("reasons", []) if isinstance(r, str)][-MAX_REASONS:]
+                latched = s.get("latched") is not False or self.restore_window_s <= 0
+                since_ts = float(s["since_ts"])
+                self._susp[g] = {"since_mono": mono - max(0.0, now - since_ts),
+                                 "since_ts": since_ts, "since_utc": utc_iso(since_ts),
+                                 "reasons": reasons or ["(no reason recorded)"],
+                                 "restorable": not latched, "latched": latched,
+                                 "latched_utc": s.get("latched_utc") if latched else None,
+                                 "healthy_since": None}
+                loaded.append(g)
+        if loaded:
+            log.warning("Suspensions reloaded from continuity.json: %s", ", ".join(loaded))
+        alive = doc.get("alive_ts")
+        if "_broken" in doc:
+            reason = f"aicontrol started and its continuity.json was unreadable ({doc['_broken']})"
+        elif self.restore_window_s <= 0:
+            reason = "aicontrol (re)started and the restore window is 0 (never by itself)"
+        elif not _is_number(alive):
+            reason = ("aicontrol started with no record of when it last ran (first start with "
+                      "Instrument On/Off)")
+        elif now - float(alive) > self.restore_window_s:
+            reason = (f"aicontrol was not running for {_dur(now - float(alive))} (since "
+                      f"{utc_iso(float(alive))}), longer than the {self.restore_window_s:g} s "
+                      f"restore window")
+        else:
+            reason = None
+        if reason:
+            self._suspend(list(GROUPS), reason, restorable=False, kind="latch", force=True,
+                          count=False)
+        else:
+            self._save_continuity()
+
+    def touch_alive(self, force: bool = False) -> None:
+        """Note in continuity.json that the service is alive (every
+        :data:`ALIVE_EVERY_S`; ``force`` at shutdown)."""
+        mono = self._mono()
+        if not force and self._last_alive_write is not None \
+                and mono - self._last_alive_write < ALIVE_EVERY_S:
+            return
+        self._save_continuity()
+
+    def _save_continuity(self) -> None:
+        if self.continuity_path is None:
+            return
+        now = self._clock()
+        with self._lock:
+            susp = {g: {"since_ts": s["since_ts"], "reasons": list(s["reasons"]),
+                        "latched": s["latched"], "latched_utc": s.get("latched_utc")}
+                    for g, s in self._susp.items() if s is not None}
+            self._last_alive_write = self._mono()
+        doc = {"alive_ts": now, "alive_utc": utc_iso(now), "mode": self.mode,
+               "suspensions": susp}
+        tmp = self.continuity_path.with_name(self.continuity_path.name + ".tmp")
+        try:
+            self.continuity_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(json.dumps(doc, indent=2, allow_nan=False) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.continuity_path)
+        except OSError as e:
+            log.error("Could not save %s: %s", self.continuity_path, e)
+
+    # the human's MQTT command ---------------------------------------------
 
     def handle_command(self, payload: Any) -> None:
         """The human's MQTT ``<cmd_prefix>/arm`` message:
-        ``{"group": "heaters"|"ln2"|"pneumatic"|"all", "armed": true|false, "by"?: str}``.
+        ``{"group": "heaters"|"ln2"|"pneumatic"|"turbo"|"all", "armed": true|false, "by"?: str}``.
 
         ``armed`` must be a JSON bool (0 / 1 / "true" are refused, as the
-        drivers' own gates do); ``"all"`` can only be disarmed.
-        """
+        drivers' own gates do); ``"all"`` can only be disarmed.  In grant mode
+        an arm is refused (the DAQ decides) and a disarm suspends until a
+        person resumes ("stop AI control")."""
         if not isinstance(payload, dict):
             log.warning("Ignoring arm command: not a JSON object")
             return
@@ -301,7 +881,7 @@ class ArmState:
         if unknown:
             problem = f"unknown key {unknown[0]!r}"
         elif not isinstance(group, str) or group not in GROUPS + ("all",):
-            problem = "group must be heaters, ln2, pneumatic or all"
+            problem = "group must be heaters, ln2, pneumatic, turbo or all"
         elif not isinstance(armed, bool):
             problem = "armed must be true or false (a JSON bool)"
         elif group == "all" and armed:
@@ -312,12 +892,15 @@ class ArmState:
                 self._audit.record("arm", f"arm command ignored: {problem}", by=by,
                                    args=payload)
             return
-        if group == "all":
-            self.disarm_all(f"disarmed by {by}", by=by)
-        elif armed:
+        if armed:
             self.arm(group, by)
+            return
+        reason = (f"stopped by {by} on the Control page" if self.mode == "grant"
+                  else f"disarmed by {by}")
+        if group == "all":
+            self.disarm_all(reason, by=by)
         else:
-            self.disarm(group, f"disarmed by {by}", by=by)
+            self.disarm(group, reason, by=by)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -488,12 +1071,13 @@ class Ln2Timers:
 # ──────────────────────────────────────────────────────────────────────────
 
 class Supervisor:
-    """Auto-disarm triggers and the LN2 auto-close, on a 1 s tick + bus observers."""
+    """Suspension triggers, restores, the grant's time-based edges and the LN2
+    auto-close, on a 1 s tick + bus observers."""
 
     def __init__(self, bus, arms: ArmState, audit, zones, timers: Ln2Timers, *,
                  clock: Callable[[], float] = time.time, tick_s: float = 1.0,
                  mono: Optional[Callable[[], float]] = None,
-                 level_stale_grace_s: float = 0.0):
+                 level_stale_grace_s: float = 0.0, grant=None):
         self._bus = bus
         self._arms = arms
         self._audit = audit
@@ -501,6 +1085,8 @@ class Supervisor:
         self._timers = timers
         self._clock = clock
         self._mono = mono if mono is not None else default_mono(clock)
+        self._started_mono = self._mono()
+        self._grant = grant
         self._tick_s = tick_s
         self.level_stale_grace_s = float(level_stale_grace_s)
         # The heater hold while a not-ok of GRACE_RULES only waits out the
@@ -665,17 +1251,47 @@ class Supervisor:
     def tick(self) -> None:
         now = self._clock()
         for g in self._arms.expired_groups():
-            self._arms.disarm(g, "the arm expired", auto=True)
+            self._arms.expire(g)
+        if self._grant is not None:
+            self._grant.check()
         if self._arms.armed_groups():
             age = self._bus.snapshot_age()
             if age is None:
-                self._arms.disarm_all("no slowcontrol snapshot has been received", auto=True)
+                if self._mono() - self._started_mono >= STARTUP_SNAPSHOT_GRACE_S:
+                    self._arms.disarm_all("no slowcontrol snapshot has been received", auto=True)
             elif age > SNAPSHOT_DISARM_AGE_S:
                 self._arms.disarm_all(f"the slowcontrol snapshot is {age:.0f} s old "
                                       f"(> {SNAPSHOT_DISARM_AGE_S:.0f} s)", auto=True)
         self._check_hold()
         self._check_service_alive()
         self._check_timers(now)
+        self._arms.tick_suspensions(self.healthy)
+        self._arms.refresh()
+        self._arms.touch_alive()
+
+    def healthy(self, group: str) -> bool:
+        """Everything ``group`` depends on is back: the broker, a fresh
+        snapshot with slowcontrol alive, and for the heaters an untripped PV
+        interlock, interlocks ok (delivered live) and no level-stale hold.
+        A suspension restores itself only after this has held for
+        :data:`RESTORE_SETTLE_S`."""
+        if not self._bus.connected():
+            return False
+        age = self._bus.snapshot_age()
+        if age is None or age > HEALTHY_SNAPSHOT_S:
+            return False
+        if self._bus.state_value("service_alive") is not True:
+            return False
+        if group == "heaters":
+            r = self._bus.raw(PV_INTERLOCK_TOPIC)
+            if not r or not isinstance(r["payload"], dict) or r["payload"].get("tripped") is not False:
+                return False
+            il = self._bus.live_payload(INTERLOCKS_TOPIC, HEALTHY_INTERLOCKS_S)
+            if not isinstance(il, dict) or il.get("ok") is not True:
+                return False
+            if self._hold is not None:
+                return False
+        return True
 
     def _check_service_alive(self) -> None:
         snap_age = self._bus.snapshot_age()
@@ -782,7 +1398,7 @@ class Supervisor:
                                    vessel=vessel)
             self._arms.disarm("ln2", f"LN2 {vessel} was still open at its "
                                      f"{minutes} min limit and was closed by the service",
-                              auto=True)
+                              auto=True, restorable=False)
         else:
             log.warning("LN2 %s: still open %.1f min after the AI opened it — close re-sent "
                         "(attempt %d)%s", vessel, open_min, attempt,
@@ -885,12 +1501,16 @@ class Ramps:
             return list(self._entries)
 
     def status(self) -> List[dict]:
-        """``[{zone, target_k, rate_k_per_min, current_k, started_utc, steps, reason}]``."""
+        """``[{zone, target_k, rate_k_per_min, current_k, started_utc, steps, reason,
+        paused}]`` (paused: a short gap in the DAQ's grant, the ramp waits)."""
         with self._lock:
-            return [{"zone": e["zone"], "target_k": e["target_k"],
-                     "rate_k_per_min": e["rate_k_per_min"], "current_k": e["current_k"],
-                     "started_utc": e["started_utc"], "steps": e["steps"], "reason": e["reason"]}
-                    for e in self._entries.values()]
+            entries = list(self._entries.values())
+        paused = self._arms.paused("heaters")
+        return [{"zone": e["zone"], "target_k": e["target_k"],
+                 "rate_k_per_min": e["rate_k_per_min"], "current_k": e["current_k"],
+                 "started_utc": e["started_utc"], "steps": e["steps"], "reason": e["reason"],
+                 "paused": paused}
+                for e in entries]
 
     def stop(self, zones: Optional[List[str]], reason: str, *, audit: bool = True,
              kind: str = "ramp") -> List[str]:

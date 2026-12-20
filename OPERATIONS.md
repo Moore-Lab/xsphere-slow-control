@@ -345,41 +345,76 @@ Reverse of cooling:
 ## AI control (Claude)
 
 The `xsphere-aicontrol` service (port 8089) lets a Claude session read
-everything and, when you allow it, change the heaters, the LN2 fill valves and
-the pneumatic gas valves. Design, tool list and deploy steps:
-`aicontrol/README.md`.
+everything and, when you allow it, change the heaters, the LN2 fill valves,
+the pneumatic gas valves and the turbo pumps. Design, tool list and deploy
+steps: `aicontrol/README.md`.
 
-### Arming
+### What Claude may use: Instrument On/Off
 
-The **AI control (Claude)** card at the top of the Control page
-(`http://xbox-pi:8088/control`) has one row per group: heaters, ln2 and
-pneumatic.
+Since 2026-12-20, **the DAQ's Instrument page decides**
+(`http://192.168.8.198:8000/instrument/`):
 
-- **arm** lets Claude write in that group, within the rails, for
-  `arm_hours` (8 h by default). **disarm**, or **disarm all**, stops it at
-  once. Disarming moves nothing.
-- Each row says what Claude may do right now, or why the group is disarmed.
-  The header pill shows "AI: off" or which groups are ARMED. "AI: no status"
-  (or "ARMED? (no status)") means the card has heard nothing from the service
-  for over 10 s: it may still be running, with the arms shown last. Arm
-  buttons are disabled then, and while this web panel has lost the broker;
-  **disarm** always stays clickable, and the page says if it was not sent.
-- Everything starts disarmed whenever the service starts. The service also
-  disarms by itself in these cases:
-  - **All groups:** the arm expires; slow control restarts; the snapshot goes
-    stale; the AI service reconnects to the broker.
-  - **Heaters:** the PV interlock trips, or the interlocks go not-ok. When
-    the only rules are `level_stale/ballast` and `level_stale/primary_xe` (a
-    GHS ESP32 dropout), the heaters are held instead: the arm stays, Claude's
-    heater writes are refused, and the row says until when. They disarm if
-    the dropout outlasts the grace (120 s; `aicontrol/README.md`,
-    "Level-stale grace").
-  - **LN2:** a valve the AI opened is still open (by its live status) at its
-    time limit. The service closes the valve, then disarms. It never acts on
-    an unknown valve state; if the status stays unknown past the limit, the
-    activity list says so — check the valve.
-- Pneumatic valves have two gates. Claude needs both the AI arm and the
-  existing "enable control" gate on the pneumatic card.
+- A person signed in there turns the instrument ON and ticks what the AI may
+  use, on the DAQ and on slow control. The slow-control boxes are Heaters, LN2
+  valves, Pneumatic gas valves and Turbo pumps.
+- A group is **in force** while the instrument is ON and its box is ticked.
+  There is no time limit.
+
+The **AI control (Claude)** card on the Control page shows this read-only:
+
+- Instrument ON/OFF, who turned it on, and the grant's age;
+- per group, IN FORCE or why not;
+- a link to the DAQ's Instrument page.
+
+**Stopping the AI.** Untick the box or turn the instrument off on the DAQ.
+On the Control page, **stop AI control** suspends every group at once. Either
+way nothing moves: Claude just cannot change anything more.
+
+**If the DAQ goes quiet.** Claude's writes are refused at once and its heater
+ramps pause. After 3 min without a grant, the ramps stop. When the grant
+comes back, the groups come back; the ramps do not restart.
+
+**Suspensions.** The service suspends groups by itself:
+
+- **All groups:** slow control restarts; the snapshot goes stale; the AI
+  service reconnects to the broker.
+- **Heaters:** the PV interlock trips, or the interlocks go not-ok. When the
+  only rules are `level_stale/ballast` and `level_stale/primary_xe` (a GHS
+  ESP32 dropout), the heaters are held instead: Claude's heater writes are
+  refused, and they are suspended only if the dropout outlasts the grace
+  (120 s; `aicontrol/README.md`, "Level-stale grace").
+- **LN2:** a valve the AI opened is still open (by its live status) at its time
+  limit. The service closes the valve first. It never acts on an unknown valve
+  state; if the status stays unknown past the limit, the activity list says
+  so — check the valve.
+
+How a suspension ends:
+
+- **By itself:** if everything is healthy again within 5 min, the group comes
+  back.
+- **By a person**, needed after a longer outage, after the LN2 auto-close,
+  after **stop AI control**, and when the AI service itself was down for more
+  than 5 min:
+  - press **resume** on that group's row (signed in, below); or
+  - untick and re-tick its box on the DAQ.
+- The row says which applies.
+
+**Signing in.** Saving rails and **resume** need you signed in with your DAQ
+account:
+
+- **sign in with your DAQ account** on the card goes to the DAQ and comes
+  back; the Pi never sees your password.
+- The sign-in lasts 12 h.
+- It works with the page opened as `http://xbox-pi:8088/control` or
+  `http://192.168.8.116:8088/control`, not through the Yale router.
+
+**Gates.** Pneumatic valves need the existing "enable control" in the
+Pneumatic card as well, and turbos "enable control" in the Turbo card. Claude
+can never change either.
+
+**Fallback.** If the DAQ is down for long, aicontrol can go back to the old
+arm buttons (`XSPHERE_AICONTROL_INSTRUMENT_MODE=arms`, `aicontrol/README.md`).
+Arms then last `arm_hours` (8 h by default) and come up off at every start.
 
 ### Rails
 
@@ -392,18 +427,23 @@ Open **rails — limits the AI can never change** on the card. The rails set:
 - per LN2 vessel, whether Claude may operate it, its maximum open time, and
   the auto flags;
 - per pneumatic valve, open and close permission, the pairs that must never
-  be open together, and the minimum interval between commands.
+  be open together, and the minimum interval between commands;
+- per turbo pump, whether Claude may start it, stop it, or hand it back to its
+  stand (which, with nothing on its X1 input, stops it about 10 s later), and
+  the minimum interval between commands. A start checks neither the backing
+  pump nor a pressure.
 
 Empty fields work like this:
 
 - An empty min / max pair means Claude may not change that quantity at all.
-- An empty step, rate or arm time means no limit.
+- An empty step, rate or arm time (arms mode only) means no limit.
 - A supply minimum of 0 V or 0 A needs "may switch off" too: it unpowers the
   heater just as switching the output off does.
 - An unticked permission means "not allowed".
 - With no rails saved, or an invalid rails file, nothing is writable.
 
-**save rails** sends the whole set. If someone saved in between, your save is
+**save rails** (signed in with your DAQ account) sends the whole set, and the
+audit records your name. If someone saved in between, your save is
 refused: press **discard edits** to load the newer rails, re-apply your change
 and save again (reloading the page also works). If the heater zones' sensor
 mapping changes, for example after the top/bottom swap is deployed, the card
@@ -487,7 +527,7 @@ names (set by Telegraf):
 | `pneumatic_control` | — | `enabled` (1 = pneumatic open/close commands acted on), `refused` (count since the service started) |
 | `environment` | `location` (ghs), `parameter` (temperature/humidity/baro_pressure) | `value` |
 | `service_heartbeat` | — | `uptime_s` |
-| `ai_control` | — | `online`, `armed_heaters`, `armed_ln2`, `armed_pneumatic` (1 = armed for Claude), `actions`, `refused`, `auto_disarms` (counts since the AI service started) |
+| `ai_control` | — | `online`, `armed_heaters`, `armed_ln2`, `armed_pneumatic`, `armed_turbo` (1 = in force for Claude), `instrument_on` (the DAQ's grant), `actions`, `refused`, `auto_disarms` (automatic suspensions; counts since the AI service started) |
 
 ### Changing what Telegraf records
 

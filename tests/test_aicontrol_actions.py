@@ -409,7 +409,7 @@ class Rig:
     def __init__(self, tmp_path, *, rails=True, interlock=True, history=None):
         self.clock = Clock()
         self.transport = LoopbackTransport()
-        self.settings = Settings(state_dir=tmp_path)
+        self.settings = Settings(state_dir=tmp_path, instrument_mode="arms")
         self.svc = Service(self.settings, self.transport, clock=self.clock, history=history,
                            confirm_timeout_s=0.3, nge_timeout_s=0.3)
         self.fake = FakeSlowcontrol(self.transport, self.clock)
@@ -1025,7 +1025,7 @@ def test_disarm_mid_call_stops_the_remaining_publishes(rig):
     rig.fake.on_command_hook = hook
     out = assert_refused(rig.call("set_heater_setpoints",
                                   {"setpoints": {"top": 170, "bottom": 170}, "reason": "r"}),
-                         "disarmed during the call", "1 command(s) had already been sent")
+                         "stopped being in force during the call", "1 command(s) had already been sent")
     assert [t for t, _p in rig.cmds()] == ["xsphere/commands/pid/top/setpoint"]
     assert len(out["published"]) == 1
 
@@ -1690,7 +1690,7 @@ def test_ln2_timer_survives_a_restart(tmp_path):
     # A new service on the same state dir (the old one died without a goodbye).
     clock = rig.clock
     transport = LoopbackTransport()
-    svc2 = Service(Settings(state_dir=tmp_path), transport, clock=clock, history=None,
+    svc2 = Service(Settings(state_dir=tmp_path, instrument_mode="arms"), transport, clock=clock, history=None,
                    confirm_timeout_s=0.3)
     fake2 = FakeSlowcontrol(transport, clock)
     fake2.valves["cryostat"].update(state=1, desired=1)
@@ -1816,7 +1816,7 @@ def test_ln2_restart_with_a_stale_timer_never_acts_on_an_unknown_status(tmp_path
     # What the broker retains: closed, auto-close and auto-open on.
     transport.inject("xsphere/status/valve/cryostat",
                      {"state": 0, "desired": 0, "auto_close": 1, "auto_open": 1}, retain=True)
-    svc = Service(Settings(state_dir=tmp_path), transport, clock=clock, history=None,
+    svc = Service(Settings(state_dir=tmp_path, instrument_mode="arms"), transport, clock=clock, history=None,
                   confirm_timeout_s=0.3)
     svc.start(threads=False)
     assert svc.timers.get("cryostat") is not None

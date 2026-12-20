@@ -85,8 +85,10 @@ surface you use (terminal, desktop app).
    copy (for a server, `"mcp__<server>__*"`), or disconnect that connector,
    before relying on the profile.
 6. Ask for `get_overview`: it must return the overview (a real MCP tool call).
-   Then, with nothing armed, ask for a heater setpoint. The tool must refuse it
-   and name the Control page.
+   Then, with the heaters not in force (the instrument off, or the Heaters box
+   unticked on the DAQ), ask for a heater setpoint. The tool must refuse it and
+   say what a person would have to do (turn the instrument on, or tick the box
+   on the DAQ's Instrument page).
 
 Verified on 2026-10-22 with Claude Code 2.1.299 in the terminal: the session
 started in `dontAsk`; the built-in tool list matched step 5; a server not in
@@ -106,5 +108,6 @@ already names its cross-session tools (`SendMessage`, `Artifact`,
   "Safety model" in `aicontrol/README.md`.
 - You can still change the permission mode from the session's UI. Deny rules
   hold in every mode, and bypass and auto are disabled.
-- Arming, disarming and the rails are yours, on the Control page. The operator
-  has no tool for them.
+- What the AI may use is yours: the instrument and its boxes on the DAQ's
+  Instrument page, the rails and resuming suspended groups on the Control page
+  (signed in with your DAQ account). The operator has no tool for any of them.

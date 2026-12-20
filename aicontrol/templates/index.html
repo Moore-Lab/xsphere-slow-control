@@ -61,12 +61,12 @@
   <span id="p-arm"   class="pill mut">arms …</span>
   <span id="p-rails" class="pill mut">rails …</span>
   <span style="flex:1"></span>
-  <a class="nav" id="nav-control" href="#">Control page — arm, disarm, rails ↗</a>
+  <a class="nav" id="nav-control" href="#">Control page — rails, resume, stop ↗</a>
 </header>
 
 <main>
   <section class="card">
-    <h2>Arms</h2>
+    <h2>What the AI may use — Instrument On/Off</h2>
     <div id="arms"></div>
     <small class="hint">This page is read-only. Arming, disarming and the rails are on the Control page (:8088/control), the
       one place a human changes them; no AI tool can. Arms start off every time this service starts and are never saved.
@@ -120,7 +120,7 @@
       <pre id="rest"></pre>
       <small class="hint">Requests carrying a browser <code>Origin</code> header are refused on <code>/mcp</code> and
         <code>/api/v1</code>, POSTs must be <code>application/json</code>, and the Host must be one of the Pi's own names. Writes
-        answer 409 when refused (not armed, outside the rails, a precondition not met) and 400 for bad arguments.</small>
+        answer 409 when refused (group not in force, outside the rails, a precondition not met) and 400 for bad arguments.</small>
     </div>
   </section>
 </main>
@@ -150,21 +150,23 @@ function fmtNum(v){
 
 const GROUPS = [["heaters","Heaters & temperature","PID setpoints, auto mode, PV source · NGE supply V / I / on-off"],
                 ["ln2","LN₂ fill valves","XV1–XV3 open / close, auto-open / auto-close"],
-                ["pneumatic","Pneumatic gas valves","ballast / pump / bottle open / close (the PLC valve gate must be enabled too)"]];
+                ["pneumatic","Pneumatic gas valves","ballast / pump / bottle open / close (the PLC valve gate must be enabled too)"],
+                ["turbo","Turbo pumps","GHS / outer turbo on / off / hand back (turbo control must be enabled too)"]];
 const LABELS = {
   arm_hours:"arm lasts (h)", setpoint_min_k:"SP min (K)", setpoint_max_k:"SP max (K)", max_step_k:"max step (K)",
   max_rate_k_per_min:"max rate (K/min)", pv_sources:"PV sources", voltage_min_v:"V min", voltage_max_v:"V max",
   current_min_a:"I min", current_max_a:"I max", may_switch_on:"may switch on", may_switch_off:"may switch off",
   may_operate:"may operate", max_open_minutes:"max open (min)", may_set_auto_open:"may turn auto-open on",
   may_disarm_auto_close:"may turn auto-close off", may_open:"may open", may_close:"may close",
-  forbid_open_together:"never open together", min_interval_s:"min interval (s)"};
+  forbid_open_together:"never open together", min_interval_s:"min interval (s)",
+  may_start:"may start", may_stop:"may stop", may_set_mode:"may hand back"};
 const EACH = {"heaters.zones":"Heaters — PID setpoints (software zone names)", "heaters.supply":"Heaters — NGE103 supply channels",
-              "ln2.vessels":"LN₂ fill valves", "pneumatic.valves":"Pneumatic gas valves"};
-const TITLES = {"general":"General", "pneumatic":"Gas valves — pairs and pacing"};
+              "ln2.vessels":"LN₂ fill valves", "pneumatic.valves":"Pneumatic gas valves", "turbo.pumps":"Turbo pumps"};
+const TITLES = {"general":"General", "pneumatic":"Gas valves — pairs and pacing", "turbo":"Turbo pumps"};
 const META = new Set(["version","revision","zone_fingerprints","updated_utc","updated_by"]);
 // Display order: the JSON arrives with sorted keys.
-const ORDER = ["general","heaters","ln2","pneumatic","zones","supply","vessels","valves",
-  "top","bottom","nozzle","cryostat","primary_xe","ballast","pump","bottle", ...Object.keys(LABELS)];
+const ORDER = ["general","heaters","ln2","pneumatic","turbo","zones","supply","vessels","valves","pumps",
+  "top","bottom","nozzle","cryostat","primary_xe","ballast","pump","bottle","ghs","outer", ...Object.keys(LABELS)];
 function entries(obj){
   const rank = k => { const i = ORDER.indexOf(k); return i < 0 ? 1e6 : i; };
   return Object.entries(obj).sort((a, b) => rank(a[0]) - rank(b[0]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
@@ -216,7 +218,9 @@ function render(){
   else { ps.textContent = "service: up" + (S.instance && S.instance!=="production" ? " · instance " + S.instance : ""); ps.className = "pill " + (S.instance && S.instance!=="production" ? "warn" : "ok"); }
   const on = GROUPS.filter(([g]) => armed(g));
   const pa = $("p-arm");
-  pa.textContent = !S ? "arms …" : on.length ? on.map(([, n]) => n.split(" ")[0]).join(" · ") + " ARMED" : "nothing armed";
+  const grant = !!S && S.mode === "grant";
+  pa.textContent = !S ? "arms …" : on.length ? on.map(([, n]) => n.split(" ")[0]).join(" · ") + (grant ? " IN FORCE" : " ARMED")
+    : grant ? "nothing in force" : "nothing armed";
   pa.className = "pill " + (!S ? "mut" : on.length ? "warn" : "mut");
   const pr = $("p-rails");
   if (!S || !isObj(S.rails)){ pr.textContent = "rails …"; pr.className = "pill mut"; }
@@ -225,10 +229,21 @@ function render(){
   else { pr.textContent = "rails: revision " + S.rails.revision; pr.className = "pill mut"; }
   if (!S){ setHtml("arms", `<div class="row"><span class="cur">${esc(ERR || "waiting for the service …")}</span></div>`); return; }
 
-  // arms
-  setHtml("arms", GROUPS.map(([g, name, what]) => {
+  // instrument + groups
+  const inst = isObj(S.instrument) ? S.instrument : null;
+  const instHtml = !inst ? "" : `<div class="blk"><div class="row"><span class="title">${
+      inst.on === true ? "Instrument ON (from the DAQ)" + (inst.by ? " — turned on by " + esc(inst.by) : "")
+      : inst.on === false ? "Instrument OFF (from the DAQ)" : "Instrument: ? — no trusted grant"}${
+      typeof inst.grant_age_s === "number" ? " · grant " + Math.round(inst.grant_age_s) + " s old" : ""}${
+      grant ? "" : " — aicontrol is in arms mode (the fallback)"}</span>
+      <a class="nav" href="${esc(inst.instrument_page || "#")}" target="_blank" rel="noopener">DAQ Instrument page ↗</a></div>
+      <div class="row"><span class="cur"${inst.available === false || inst.fresh === false ? ' style="color:var(--bad)"' : ""}>${esc(inst.why || "")}</span></div></div>`;
+  setHtml("arms", instHtml + GROUPS.map(([g, name, what]) => {
     const a = isObj(S.arms) && isObj(S.arms[g]) ? S.arms[g] : {}, isOn = armed(g), ld = isObj(a.last_disarm) ? a.last_disarm : null;
-    const state = isOn
+    const state = grant
+      ? (isOn ? `<span style="color:var(--warn)">⚠ IN FORCE since ${esc(when(a.since_utc))}</span>`
+              : `<span${isObj(a.suspended) ? ' style="color:var(--warn)"' : ""}>${a.paused ? "paused — " : ""}${esc(a.why || "not in force")}</span>`)
+      : isOn
       ? `<span style="color:var(--warn)">⚠ ARMED since ${esc(when(a.since_utc))}${a.by ? " (" + esc(a.by) + ")" : ""}${a.expires_utc ? " — lapses " + esc(when(a.expires_utc)) : " — no time limit"}</span>`
       : ld && ld.reason ? `disarmed ${esc(when(ld.utc))} — ${esc(ld.reason)}` : `disarmed since the service started${S.started_utc ? " (" + esc(when(S.started_utc)) + ")" : ""}`;
     const may = isObj(S.may_now) && S.may_now[g] ? S.may_now[g] : "–";
@@ -247,7 +262,7 @@ function render(){
       <span class="kv"><span class="k">actions</span><span class="num">${esc(S.actions ?? 0)}</span></span>
       <span class="kv"><span class="k">refused</span><span class="num">${esc(S.refused ?? 0)}</span></span>
       <span class="kv"><span class="k">notes</span><span class="num">${esc(S.notes ?? 0)}</span></span>
-      <span class="kv"><span class="k">automatic disarms</span><span class="num">${esc(S.auto_disarms ?? 0)}</span></span></div>
+      <span class="kv"><span class="k">automatic ${grant ? "suspensions" : "disarms"}</span><span class="num">${esc(S.auto_disarms ?? 0)}</span></span></div>
       <div class="row"><span class="cur">${il ? "PV interlock band " + esc(fmtNum(il.min_k)) + "–" + esc(fmtNum(il.max_k)) + " K" + (il.tripped ? ` — <span style="color:var(--bad)">TRIPPED</span>` : " — not tripped") : "PV interlock: not seen yet"}</span></div></div>
     <div class="blk">
       <div class="row"><span class="cur">${la ? "last action " + esc(when(la.utc)) + " — " + esc([la.tool, la.detail].filter(Boolean).join(": ")) + (la.reason ? " — “" + esc(la.reason) + "”" : "") : "no AI action since the service started"}</span></div>
@@ -255,7 +270,7 @@ function render(){
       ${lr ? `<div class="row"><span class="cur">last rails save ${esc(when(lr.utc))} — ${lr.ok ? "accepted" : "refused: " + esc(lr.error || "?")}</span></div>` : ""}</div>
     <div class="blk">
       <div class="row"><span class="title">heater ramps</span></div>
-      ${ramps.length ? ramps.map(r => `<div class="row"><span class="num">${esc(r.zone)} → ${esc(fmtNum(r.target_k))} K at ${esc(fmtNum(r.rate_k_per_min))} K/min, now ${esc(fmtNum(r.current_k))} K</span><span class="cur">since ${esc(when(r.started_utc))}</span></div>`).join("") : `<div class="row"><span class="cur">none</span></div>`}
+      ${ramps.length ? ramps.map(r => `<div class="row"><span class="num">${r.paused ? "⏸ PAUSED (no fresh grant) " : ""}${esc(r.zone)} → ${esc(fmtNum(r.target_k))} K at ${esc(fmtNum(r.rate_k_per_min))} K/min, now ${esc(fmtNum(r.current_k))} K</span><span class="cur">since ${esc(when(r.started_utc))}</span></div>`).join("") : `<div class="row"><span class="cur">none</span></div>`}
       <div class="row"><span class="title">LN₂ valves the AI opened</span></div>
       ${timers.length ? timers.map(([v, t]) => `<div class="row"><span style="color:var(--warn)">${esc(v)} opened ${esc(when(t.opened_utc))} — the service closes it at ${esc(when(t.deadline_utc))} if still open</span></div>`).join("") : `<div class="row"><span class="cur">none</span></div>`}
     </div>`);
@@ -333,7 +348,7 @@ async function tick(){
     "GET  " + here + "/api/v1/history             query_history",
     "GET  " + here + "/api/v1/ai_control          get_ai_control (what this page shows)",
     "GET  " + here + "/api/v1/guide               get_guide",
-    "POST " + here + "/api/v1/actions/<tool>      any tool, arguments as a JSON body (writes need an armed group)",
+    "POST " + here + "/api/v1/actions/<tool>      any tool, arguments as a JSON body (writes need their group in force)",
     "GET  " + here + "/healthz"].join("\n");
 })();
 tick(); setInterval(tick, 3000);

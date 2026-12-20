@@ -20,6 +20,14 @@ deliberately fenced off from the live experiment:
 The InfluxDB token is read from the repo's ``.env`` (``INFLUX_TOKEN``) unless
 ``XSPHERE_AICONTROL_INFLUX_TOKEN`` overrides it.  Only *where* the token came
 from is ever logged or shown, never its value.
+
+**Instrument On/Off** (aicontrol/instrument.py).  With
+``XSPHERE_AICONTROL_INSTRUMENT_MODE=grant`` (the default) the DAQ's signed
+grant decides which groups the AI may use; ``arms`` goes back to the Control
+page's arm buttons.  The DAQ's address (``XSPHERE_AICONTROL_DAQ_URL``) gives
+the grant URL, the Instrument page and the sign-in hand-off.  The shared secret
+is a file (``XSPHERE_AICONTROL_INSTRUMENT_SECRET``) that only the service user
+may read; its path is logged at start, its contents never.
 """
 
 from __future__ import annotations
@@ -53,6 +61,27 @@ DEFAULT_LEVEL_STALE_GRACE_S = 120.0
 #: are then still disarmed after interlocks.py's 60 s + this, at most ~11 min
 #: after the GHS ESP32 went quiet.
 MAX_LEVEL_STALE_GRACE_S = 600.0
+
+#: Instrument On/Off.  "grant": the DAQ's signed grant decides what the AI may
+#: use; "arms": the Control page's arm buttons, as before 2026-12-20.
+INSTRUMENT_MODES = ("grant", "arms")
+DEFAULT_INSTRUMENT_MODE = "grant"
+#: The DAQ panel (DHCP: one setting moves the grant URL, the Instrument page
+#: link and the sign-in hand-off together).
+DEFAULT_DAQ_URL = "http://192.168.8.198:8000"
+#: Where production looks for the shared secret: the service user's
+#: ~/.xsphere, as on the DAQ PC.  Never inside the repo.
+DEFAULT_SECRET_NAME = Path(".xsphere") / "instrument.secret"
+DEFAULT_GRANT_POLL_S = 10.0
+#: No trusted grant for this long tears AI control down (ramps stop); shorter
+#: gaps only refuse writes and pause ramps.
+DEFAULT_GRANT_GRACE_S = 180.0
+#: An automatic suspension (broker blip, slowcontrol restart, stale snapshot,
+#: interlock) undoes itself if everything is healthy again within this long;
+#: after it a person must act.  0 = never by itself.
+DEFAULT_RESTORE_WINDOW_S = 300.0
+#: How long a DAQ sign-in on the Pi lasts.
+DEFAULT_SESSION_HOURS = 12.0
 
 #: Broker hosts a test instance may use.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -138,6 +167,11 @@ def _port(env: Mapping[str, str], name: str, default: int) -> int:
     return port
 
 
+def _seconds(env: Mapping[str, str], name: str, default: float, lo: float, hi: float) -> float:
+    raw = (env.get(name) or "").strip()
+    return check_seconds(raw if raw else default, name, lo, hi)
+
+
 def check_grace_s(value, name: str = "level_stale_grace_s") -> float:
     """A level-stale grace in seconds: a finite number from 0 to
     :data:`MAX_LEVEL_STALE_GRACE_S` (0 = disarm at once, as before)."""
@@ -149,6 +183,40 @@ def check_grace_s(value, name: str = "level_stale_grace_s") -> float:
         raise ConfigError(f"{name}={value!r} must be from 0 to "
                           f"{MAX_LEVEL_STALE_GRACE_S:g} s")
     return grace
+
+
+def check_seconds(value, name: str, lo: float, hi: float) -> float:
+    """A finite number of seconds from ``lo`` to ``hi`` (bools refused)."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ConfigError(f"{name}={value!r} is not a number of seconds") from None
+    if isinstance(value, bool) or not lo <= v <= hi:
+        raise ConfigError(f"{name}={value!r} must be from {lo:g} to {hi:g}")
+    return v
+
+
+def check_mode(value, name: str = "instrument_mode") -> str:
+    v = str(value or "").strip().lower()
+    if v not in INSTRUMENT_MODES:
+        raise ConfigError(f"{name}={value!r} must be one of {', '.join(INSTRUMENT_MODES)}")
+    return v
+
+
+def check_daq_url(value, name: str = "daq_url") -> str:
+    """``http://host[:port]`` with no path, query or credentials; no trailing slash."""
+    from urllib.parse import urlsplit
+    text = str(value or "").strip().rstrip("/")
+    try:
+        u = urlsplit(text)
+        port = u.port
+    except ValueError:
+        raise ConfigError(f"{name}={value!r} is not a URL") from None
+    if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password \
+            or u.path or u.query or u.fragment:
+        raise ConfigError(f"{name}={value!r} must be http://host[:port] (no path)")
+    del port
+    return text
 
 
 def _same_path(a: Path, b: Path) -> bool:
@@ -188,7 +256,15 @@ class Settings:
                  influx_token: Optional[str] = None,
                  influx_token_source: str = "none",
                  env_file: Optional[Path] = None,
-                 level_stale_grace_s: float = DEFAULT_LEVEL_STALE_GRACE_S):
+                 level_stale_grace_s: float = DEFAULT_LEVEL_STALE_GRACE_S,
+                 instrument_mode: str = DEFAULT_INSTRUMENT_MODE,
+                 daq_url: str = DEFAULT_DAQ_URL,
+                 secret_path: Optional[Path] = None,
+                 grant_poll_s: float = DEFAULT_GRANT_POLL_S,
+                 grant_grace_s: float = DEFAULT_GRANT_GRACE_S,
+                 restore_window_s: float = DEFAULT_RESTORE_WINDOW_S,
+                 session_hours: float = DEFAULT_SESSION_HOURS,
+                 control_port: int = 8088):
         self.instance = (instance or "test").strip() or "test"
         self.production = self.instance == PRODUCTION
         self.mqtt_host = mqtt_host
@@ -224,6 +300,23 @@ class Settings:
         # rules holds heater writes before it disarms the heaters (arms.py,
         # Supervisor).  0 = disarm at once, the behaviour before this setting.
         self.level_stale_grace_s = check_grace_s(level_stale_grace_s)
+        # Instrument On/Off (instrument.py).
+        self.instrument_mode = check_mode(instrument_mode)
+        self.daq_url = check_daq_url(daq_url)
+        if secret_path is not None:
+            self.secret_path = Path(secret_path)
+        elif self.production:
+            self.secret_path = Path.home() / DEFAULT_SECRET_NAME
+        else:
+            # A test instance on the DAQ PC must not pick up the rig's real
+            # secret from ~/.xsphere by default.
+            self.secret_path = self.state_dir / "instrument.secret"
+        self.grant_poll_s = check_seconds(grant_poll_s, "grant_poll_s", 2.0, 60.0)
+        self.grant_grace_s = check_seconds(grant_grace_s, "grant_grace_s", 10.0, 3600.0)
+        self.restore_window_s = check_seconds(restore_window_s, "restore_window_s", 0.0, 3600.0)
+        self.session_hours = check_seconds(session_hours, "session_hours", 0.25, 24.0)
+        # The web panel's port (its Control page may call /human/* here).
+        self.control_port = int(control_port)
 
         if self.production:
             self.client_id = "xsphere-aicontrol"
@@ -261,6 +354,23 @@ class Settings:
         return self.state_dir / "runtime.json"
 
     @property
+    def continuity_path(self) -> Path:
+        """Suspensions and the last time the service was alive (arms.py)."""
+        return self.state_dir / "continuity.json"
+
+    @property
+    def grant_url(self) -> str:
+        return f"{self.daq_url}/instrument/api/grant"
+
+    @property
+    def instrument_page(self) -> str:
+        return f"{self.daq_url}/instrument/"
+
+    @property
+    def handoff_url(self) -> str:
+        return f"{self.daq_url}/instrument/handoff"
+
+    @property
     def state_yaml(self) -> Path:
         return self.repo_root / "slowcontrol" / "state.yaml"
 
@@ -271,6 +381,25 @@ class Settings:
     def host_allowed(self, host_header: Optional[str]) -> bool:
         """True when a Host / Origin hostname (port ignored) is allowed."""
         return bool(host_header) and host_without_port(host_header) in self.allowed_hosts
+
+    def origin_allowed(self, origin: Optional[str]) -> bool:
+        """True for an ``Origin`` that is the Control page (:``control_port``)
+        or this service's own pages (:``http_port``) on one of the Pi's own
+        names.  Other ports on the Pi (Node-RED, Grafana, code-server) are
+        not trusted: anyone on the LAN can serve a page from some of them."""
+        from urllib.parse import urlsplit
+        if not origin:
+            return False
+        try:
+            u = urlsplit(origin.strip())
+            port = u.port
+        except ValueError:
+            return False
+        if port is None:
+            port = 443 if u.scheme == "https" else 80
+        return (u.scheme in ("http", "https") and bool(u.hostname)
+                and host_without_port(u.hostname) in self.allowed_hosts
+                and port in (self.control_port, self.http_port))
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> "Settings":
@@ -313,6 +442,24 @@ class Settings:
                 (env.get("XSPHERE_AICONTROL_LEVEL_STALE_GRACE_S") or "").strip()
                 or DEFAULT_LEVEL_STALE_GRACE_S,
                 "XSPHERE_AICONTROL_LEVEL_STALE_GRACE_S"),
+            instrument_mode=check_mode(
+                (env.get("XSPHERE_AICONTROL_INSTRUMENT_MODE") or "").strip()
+                or DEFAULT_INSTRUMENT_MODE, "XSPHERE_AICONTROL_INSTRUMENT_MODE"),
+            daq_url=check_daq_url(
+                (env.get("XSPHERE_AICONTROL_DAQ_URL") or "").strip() or DEFAULT_DAQ_URL,
+                "XSPHERE_AICONTROL_DAQ_URL"),
+            secret_path=(Path(env["XSPHERE_AICONTROL_INSTRUMENT_SECRET"].strip())
+                         if (env.get("XSPHERE_AICONTROL_INSTRUMENT_SECRET") or "").strip()
+                         else None),
+            grant_poll_s=_seconds(env, "XSPHERE_AICONTROL_GRANT_POLL_S", DEFAULT_GRANT_POLL_S,
+                                  2.0, 60.0),
+            grant_grace_s=_seconds(env, "XSPHERE_AICONTROL_GRANT_GRACE_S",
+                                   DEFAULT_GRANT_GRACE_S, 10.0, 3600.0),
+            restore_window_s=_seconds(env, "XSPHERE_AICONTROL_RESTORE_WINDOW_S",
+                                      DEFAULT_RESTORE_WINDOW_S, 0.0, 3600.0),
+            session_hours=_seconds(env, "XSPHERE_AICONTROL_SESSION_HOURS",
+                                   DEFAULT_SESSION_HOURS, 0.25, 24.0),
+            control_port=_port(env, "XSPHERE_WEB_PORT", 8088),
         )
 
     def log_startup(self) -> None:
@@ -334,9 +481,22 @@ class Settings:
                         "once)", self.level_stale_grace_s)
         else:
             log.info("Level-stale grace 0 s: any not-ok interlock disarms the heaters at once")
+        if self.instrument_mode == "grant":
+            log.warning("Instrument mode GRANT: the AI may use a group only while the DAQ's "
+                        "signed grant (%s, polled every %g s) says ON with its box ticked; no "
+                        "trusted grant for %g s stops running ramps; shared secret file %s",
+                        self.grant_url, self.grant_poll_s, self.grant_grace_s, self.secret_path)
+        else:
+            log.warning("Instrument mode ARMS (fallback): the Control page's arm buttons decide; "
+                        "the DAQ's grant (%s) is only shown", self.grant_url)
+        log.info("Automatic suspensions undo themselves within %g s of healthy data%s; DAQ "
+                 "sign-ins last %g h", self.restore_window_s,
+                 " (0: never by themselves)" if self.restore_window_s <= 0 else "",
+                 self.session_hours)
 
-    def __repr__(self) -> str:      # never shows the token
+    def __repr__(self) -> str:      # never shows the token or the secret
         return (f"Settings(instance={self.instance!r}, mqtt={self.mqtt_host}:{self.mqtt_port}, "
                 f"client_id={self.client_id!r}, status_topic={self.status_topic!r}, "
                 f"cmd_prefix={self.cmd_prefix!r}, http={self.http_host}:{self.http_port}, "
-                f"state_dir={str(self.state_dir)!r}, token_source={self.influx_token_source!r})")
+                f"state_dir={str(self.state_dir)!r}, token_source={self.influx_token_source!r}, "
+                f"instrument_mode={self.instrument_mode!r}, daq_url={self.daq_url!r})")
