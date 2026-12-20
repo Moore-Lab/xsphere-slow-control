@@ -36,8 +36,18 @@ MQTT interface
     xsphere/commands/valve/{vessel}/auto_open  {"enabled": true|false}
     xsphere/commands/valve/{vessel}/auto_close {"enabled": true|false}
 
-  Publish (filtered level data):
-    xsphere/sensors/level/{vessel}            {"raw": X, "filtered": Y}
+  Publish (this controller's view, retained):
+    xsphere/status/autovalve/{vessel}         {"raw": X, "filtered": Y,
+                                               "valve_open": 0|1,
+                                               "auto_open": 0|1, "auto_close": 0|1}
+
+    Not on xsphere/sensors/level/{vessel}: that is this controller's own
+    input (the GHS ESP32 publishes ballast / primary_xe there, the PLC driver
+    the cryostat's raw + filtered).  Republishing there, as it did until
+    2026-12-20, fed every republish straight back into _on_level — an endless
+    loop that also re-filtered the same reading over and over, and on the
+    cryostat topic overwrote the PLC's own filtered value that the registry and
+    Telegraf read.
 
   Publish (alerts):
     xsphere/alerts/fill_timeout/{vessel}      {"vessel": ..., "msg": ...}
@@ -52,7 +62,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Optional
 
 from slowcontrol.controllers.base import Controller
-from slowcontrol.core.mqtt import command_topic, sensor_topic, status_topic
+from slowcontrol.core.mqtt import command_topic
 
 log = logging.getLogger(__name__)
 
@@ -159,12 +169,15 @@ class AutovalveController(Controller):
                 s.level_filtered = ALPHA * raw + (1 - ALPHA) * s.level_filtered
             s.level_raw = raw
 
-        # Republish with both raw and filtered values (Telegraf picks this up)
-        self._mqtt.publish_sensor(
-            "level", vessel,
-            payload={"raw": round(raw, 4),
-                     "filtered": round(s.level_filtered, 4)},
-        )
+        # Our own view goes on our own status topic — never back onto the
+        # level topic this callback listens to (see the module docstring).
+        with self._lock:
+            view = {"raw": round(raw, 4),
+                    "filtered": round(s.level_filtered, 4),
+                    "valve_open": int(s.valve_open),
+                    "auto_open": int(s.auto_open_en),
+                    "auto_close": int(s.auto_close_en)}
+        self._mqtt.publish_status("autovalve", vessel, payload=view)
 
         self._evaluate(vessel)
 
