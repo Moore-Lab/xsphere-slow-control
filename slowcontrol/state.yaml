@@ -187,8 +187,10 @@ groups:
       period_s: 7.5
 
   # ── LN₂ levels (FDC1004 coaxial probes; 0–10 scaled) ────────────────────
-  # `filtered` is the PLC/autovalve exponential filter; fall back to `raw` when
-  # the autovalve controller is disabled (the ESP32 only publishes `raw`).
+  # `filtered` is the PLC's exponential filter (cryostat, DF303); the ESP32
+  # only publishes `raw` (ballast, primary_xe), so those fall back to it.  The
+  # optional Python autovalve controller keeps its own filtered view on
+  # xsphere/status/autovalve/{vessel}, not on these topics.
   level:
     level_cryostat:
       kind: analog

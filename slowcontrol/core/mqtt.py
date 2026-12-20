@@ -465,22 +465,31 @@ class MqttClient:
             except Exception:
                 log.exception("Error in MQTT callback for %s", topic)
 
-    def _drain_local(self) -> None:
-        """Deliver every queued local-loopback message, in order."""
+    def _drain_local(self) -> bool:
+        """Deliver the local-loopback messages queued when this pass starts,
+        in order.  Messages the callbacks publish meanwhile wait for the next
+        pass, so a callback that feeds itself (publishes to a topic it
+        listens to) cannot keep the dispatch lock — and with it paho's
+        on_connect / on_message — forever.  True if more are waiting."""
         with self._dispatch_lock:
-            while True:
+            with self._lock:
+                n = len(self._local)
+            for _ in range(n):
                 with self._lock:
                     if not self._local:
-                        return
+                        break
                     topic, raw = self._local.popleft()
                 self._dispatch(topic, raw)
+            with self._lock:
+                return bool(self._local)
 
     def _local_loop(self) -> None:
         while not self._local_stop:
             self._local_wake.wait(1.0)
             self._local_wake.clear()
             try:
-                self._drain_local()
+                if self._drain_local():
+                    self._local_wake.set()
             except Exception:
                 log.exception("MQTT local loopback: dispatch failed")
 

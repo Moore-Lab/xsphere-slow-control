@@ -430,3 +430,22 @@ def test_loopback_can_be_switched_off(broker, make_client):
     c.publish_sensor("test", "reading", payload={"value": 1})
     time.sleep(0.3)
     assert got == [] and c.outage_summary()["local"] == 0
+
+
+def test_a_self_feeding_callback_cannot_hold_the_dispatcher(make_client):
+    """One drain pass delivers only what was queued when it began; whatever
+    the callbacks publish meanwhile waits for the next pass (the dispatch lock
+    is released in between, so on_connect / on_message are never starved)."""
+    c = make_client(_free_port())                   # never connected; no dispatcher thread
+    calls = []
+
+    def echo(topic, payload):
+        calls.append(payload["n"])
+        c.publish(topic, {"n": payload["n"] + 1})   # feeds itself
+
+    c.subscribe("xsphere/test/echo", echo)
+    c.publish("xsphere/test/echo", {"n": 0})
+    assert c._drain_local() is True                 # more waiting…
+    assert calls == [0]                             # …but this pass took one
+    assert c._drain_local() is True
+    assert calls == [0, 1]
