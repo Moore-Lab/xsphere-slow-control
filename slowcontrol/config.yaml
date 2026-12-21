@@ -64,6 +64,27 @@ plc:
   # acceptance test in docs/pid-windup.md shows the PLC accepts the write.
   pid_integrator_guard: false
 
+  # State continuity — a restart of the Pi, of this service or of the PLC
+  # leaves the cryostat doing what it was doing (docs/plc-continuity.md).
+  # The operator's settings are journalled to slowcontrol/plc_state.json;
+  # memory markers DS4491 / DF490 / C1990 tell whether the PLC kept its
+  # values through a restart, and what it lost is written back.
+  #
+  # No LabJack reading this long after a start is not yet an interlock fault
+  # (it used to trip at once and put SP = 3 K on every heater).
+  pv_startup_grace_s: 30.0
+  # After the PLC loses its DS memory, put the gas valves back as on record too.
+  restore_pneumatic: true
+  # For the ladder's watchdog rungs (not in the PLC program yet — see the doc).
+  # Quote the words: YAML reads a bare off as false.
+  pi_watchdog_s: 60.0          # heartbeat DS4490 unchanged this long = Pi silent
+  pi_loss_heaters: "off"       # "off" | "plc_rtd" (regulate on PLC RTDs, once they read right)
+  ln2_backstop: "always"       # "off" | "pi_silent" | "always" — RTD4 backstop fill on XV3
+  ln2_backstop_open_above_k: 135.0
+  ln2_backstop_close_below_k: 110.0
+  ln2_backstop_max_open_s: 600.0
+  ln2_backstop_min_gap_s: 1200.0
+
 # Omega logger is no longer in use.
 
 # Omega RDXL6SD-USB temperature logger — Modbus RTU over USB-serial.

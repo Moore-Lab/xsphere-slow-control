@@ -20,6 +20,14 @@ held at 0 % with PV below SP because its Bias sank below the output floor —
 and can undo it; see "PID integrator windup" in PlcDriver and
 docs/pid-windup.md.
 
+And it keeps a restart of the Pi, of this service or of the PLC from changing
+what the cryostat is doing: a journal of the operator's settings
+(slowcontrol/plc_state.json), memory markers that tell whether the PLC kept
+its values through a restart, a heartbeat for the ladder's watchdog, and no
+interlock trip just because the LabJack has not reported in the first seconds
+after a start.  See "State continuity" in PlcDriver, drivers/plc_continuity.py
+and docs/plc-continuity.md.
+
 # ==========================================================================
 # CLICK PLC Modbus TCP Register Address Mapping
 # ==========================================================================
@@ -82,9 +90,21 @@ from pymodbus.client import ModbusTcpClient
 from pymodbus.exceptions import ModbusException
 
 from slowcontrol.drivers.base import SensorDriver
+from slowcontrol.drivers import plc_continuity as cont
 from slowcontrol.core.mqtt import sensor_topic
 
 log = logging.getLogger(__name__)
+
+# The journal of operator settings (drivers/plc_continuity.py), next to the
+# other runtime state files.
+DEFAULT_STATE_PATH = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "plc_state.json"))
+
+# After a restore that touched the PID modes' memory, how long to let the PLC
+# scan before checking each loop is back in the mode on record.
+MODE_CHECK_DELAY_S = 5.0
+# How often xsphere/status/plc_continuity is republished when nothing changed.
+CONTINUITY_STATUS_EVERY_S = 10.0
 
 # ---------------------------------------------------------------------------
 # Modbus base addresses (verify against C2-USERM Appendix D)
@@ -406,7 +426,8 @@ CELSIUS_TO_KELVIN = 273.15
 class PlcDriver(SensorDriver):
     NAME = "plc"
 
-    def __init__(self, config, mqtt, pid_rescue_path: Optional[str] = None):
+    def __init__(self, config, mqtt, pid_rescue_path: Optional[str] = None,
+                 state_path: Optional[str] = None):
         super().__init__(config, mqtt)
         self._client: Optional[ModbusTcpClient] = None
         # pymodbus 3.x sync TCP client is NOT thread-safe — concurrent calls
@@ -508,6 +529,35 @@ class PlcDriver(SensorDriver):
                         "treated as off", config.plc.pid_stuck_off_remedy)
         self._load_pid_rescue()
 
+        # State continuity — see "State continuity" below.  The journal is
+        # read now, so the expressions are back before the first poll; the
+        # MQTT thread (operator commands) and the poll thread both write it,
+        # under _journal_lock, and only the poll thread saves it.
+        self._journal = cont.Journal(state_path or DEFAULT_STATE_PATH)
+        self._journal_lock = threading.Lock()
+        self._journal_dirty = False
+        self._journal.load()
+        for zone in _PID_BLOCKS:
+            saved = self._journal.pid(zone)
+            self._pid_sp_expr[zone] = str(saved.get("setpoint_expr") or "")
+            self._pid_pv_expr[zone] = str(saved.get("pv_expr") or "")
+        if self._journal.loaded == "loaded":
+            log.info("[plc] journal %s (saved %s): setpoints %s; PV sources %s",
+                     self._journal.path, self._journal.data.get("saved_utc") or "?",
+                     _exprs_text(self._pid_sp_expr), _exprs_text(self._pid_pv_expr))
+        # No LabJack reading yet is not an interlock fault until this long
+        # after the start: the PLC keeps doing what it was doing meanwhile.
+        self._grace_until = time.monotonic() + max(0.0, config.plc.pv_startup_grace_s)
+        self._grace_noted = False
+        self._memory: Dict[str, str] = {"ds": "unknown", "df": "unknown", "c": "unknown"}
+        self._first_look_done = False
+        self._heartbeat = 0
+        self._ladder: Dict[str, int] = {}
+        self._mode_check_at: Optional[float] = None
+        self._continuity_published_at = float("-inf")
+        self._continuity_last: Optional[str] = None
+        self._fallback = self._fallback_settings()
+
     @property
     def poll_interval(self) -> float:
         return self._config.plc.poll_interval
@@ -523,10 +573,24 @@ class PlcDriver(SensorDriver):
             port=cfg.port,
             timeout=cfg.timeout,
         )
-        if not self._client.connect():
-            raise ConnectionError(
-                f"Could not connect to PLC at {cfg.host}:{cfg.port}"
-            )
+        # A PLC that cannot be reached yet does not stop the driver: raising
+        # here would leave it disabled for the life of the service (no polls,
+        # no interlock, no heartbeat) — after a lab power cut the PLC or the
+        # router can easily come up after the Pi.  poll() reconnects.
+        try:
+            ok = self._client.connect()
+        except Exception as exc:
+            log.warning("[plc] Modbus connect to %s:%d failed (%s) — will keep trying",
+                        cfg.host, cfg.port, exc)
+            ok = False
+        if not ok:
+            log.warning("[plc] PLC at %s:%d not reachable yet — will keep trying "
+                        "every poll", cfg.host, cfg.port)
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
 
         # Subscribe to level sensor topics so we can forward to PLC
         for vessel, topic in LEVEL_SOURCE_TOPICS.items():
@@ -570,11 +634,13 @@ class PlcDriver(SensorDriver):
         for zone in _PID_BLOCKS:
             self._mqtt.publish(f"xsphere/alerts/pid_stuck_off/{zone}", "",
                                qos=1, retain=True)
+        self._publish_continuity_status(force=True)
         # (Sensor aliases for setpoint/pv expressions — rtd1..6, tc1..4 — are
         # populated directly when the PlcDriver reads the PLC RTDs and when
         # the LabJack callbacks fire, avoiding any MQTT round-trip race.)
 
     def disconnect(self) -> None:
+        self._save_journal()
         if self._client:
             # A loop this service put in Manual and has not yet seen back in
             # Auto gets one last Auto request on the way out (best effort —
@@ -617,9 +683,16 @@ class PlcDriver(SensorDriver):
         return True
 
     def poll(self) -> None:
+        # An operator's setting is on disk even while the PLC is unreachable.
+        self._save_journal()
         if not self._ensure_modbus():
+            self._publish_continuity_status()
             return
         try:
+            # Before anything is written: did the PLC lose memory since the
+            # last look (fill it back in), or is this the first look since the
+            # start (adopt what it is doing)?  See "State continuity".
+            marks = self._continuity_check()
             # The PV interlock is decided first, from the LabJack data already
             # cached, so that nothing below writes a PID setpoint or PV while
             # it is tripped: the trip is the only writer of SP then.
@@ -627,9 +700,13 @@ class PlcDriver(SensorDriver):
             self._publish_rtds()
             self._publish_level()
             pid = self._publish_pid_status(tripped)
-            self._publish_valve_status()
+            valves = self._publish_valve_status()
             self._write_level_to_plc()
-            if not tripped:
+            # Starting up (grace, a LabJack channel not heard from yet): no
+            # trip, and no setpoint / PV writes either — the PLC keeps exactly
+            # what it has, a trip's 3 K from before the restart included,
+            # until the readings are in or the grace ends (and then trips).
+            if not tripped and not self._starting():
                 self._write_pid_expressions()
             self._write_labjack_to_plc(tripped)
             # Windup guard / stuck-off remedy last: a toggle waits a second or
@@ -638,14 +715,18 @@ class PlcDriver(SensorDriver):
             # Last, and fenced off: a fault in this readback must not send the
             # PID-expression and PV-interlock writes above down the reconnect
             # path on every poll.
+            pneumatic: Optional[Dict[str, int]] = None
             try:
-                self._publish_pneumatic_status()
+                pneumatic = self._publish_pneumatic_status()
                 # Republished every poll, so the registry can tell a live
                 # "disabled" from a dead driver and Telegraf logs it next to
                 # the valves' desired state.
                 self._publish_pneumatic_control_status()
             except Exception as exc:
                 log.warning("[plc] pneumatic valve readback failed: %s", exc)
+            # Heartbeat and the ladder's fallback settings; the journal brought
+            # level with what this poll read.
+            self._continuity_finish(marks, pid, valves, pneumatic, tripped)
         except (BrokenPipeError, ConnectionResetError, ConnectionError, OSError, ModbusException) as exc:
             log.warning("[plc] Modbus poll error — will reconnect: %s", exc)
             try:
@@ -885,6 +966,13 @@ class PlcDriver(SensorDriver):
         for ch in REG_LABJACK_RTD_WRITE:
             val_c = self._labjack_rtd_c.get(ch)
             ts    = self._labjack_rtd_ts.get(ch)
+            if ts is None and now < self._grace_until:
+                # Just started and this channel has not reported yet.  Not a
+                # fault yet: tripping now would put SP = 3 K on every heater
+                # each time the service restarts.  The PLC carries on as it
+                # was meanwhile; a channel still silent when the grace ends
+                # trips it then (pv_startup_grace_s).
+                continue
             if ts is None or (now - ts) > stale_s:
                 reasons[ch] = "stale"
             elif val_c is None:
@@ -1201,7 +1289,8 @@ class PlcDriver(SensorDriver):
     # Publish: Valve status
     # ------------------------------------------------------------------
 
-    def _publish_valve_status(self) -> None:
+    def _publish_valve_status(self) -> Dict[str, dict]:
+        """xsphere/status/valve/{vessel}; returns what was read, per vessel."""
         vessels = {
             "cryostat":   ("cryostat_state",   "cryostat_desired",
                            "cryostat_auto_close",   "cryostat_auto_open"),
@@ -1210,6 +1299,7 @@ class PlcDriver(SensorDriver):
             "ballast":    ("ballast_state",     "ballast_desired",
                            "ballast_auto_close",    "ballast_auto_open"),
         }
+        read: Dict[str, dict] = {}
         for vessel, (sk, dk, ack, aok) in vessels.items():
             state   = self._read_int(REG_VALVE[sk])
             desired = self._read_int(REG_VALVE[dk])
@@ -1217,17 +1307,17 @@ class PlcDriver(SensorDriver):
             ao      = self._read_int(REG_VALVE[aok])
             if state is None:
                 continue
-            self._mqtt.publish_status(
-                "valve", vessel,
-                payload={
-                    "state":      state,
-                    "desired":    desired,
-                    "auto_close": ac,
-                    "auto_open":  ao,
-                },
-            )
+            payload = {
+                "state":      state,
+                "desired":    desired,
+                "auto_close": ac,
+                "auto_open":  ao,
+            }
+            read[vessel] = payload
+            self._mqtt.publish_status("valve", vessel, payload=payload)
+        return read
 
-    def _publish_pneumatic_status(self) -> None:
+    def _publish_pneumatic_status(self) -> Dict[str, int]:
         """xsphere/status/pneumatic/{name}
                → {"state": 0|1, "desired": 0|1, "relay": 0|1}
 
@@ -1239,7 +1329,10 @@ class PlcDriver(SensorDriver):
         `state` and `relay` are left out, not inferred from `desired`, when
         the coil cannot be read — so a consumer never mistakes the command for
         the relay's answer.
+
+        Returns {name: desired register as read} for the journal.
         """
+        registers: Dict[str, int] = {}
         for name, (desired_addr, coil_addr, normally_open) in PNEUMATIC_VALVES.items():
             register = self._read_int(desired_addr)
             relay = self._read_coil(coil_addr)
@@ -1247,12 +1340,14 @@ class PlcDriver(SensorDriver):
                 continue
             payload = {}
             if register is not None:
+                registers[name] = register
                 # The ladder energises on == 1 exactly; anything else is off.
                 payload["desired"] = int((register == 1) != normally_open)
             if relay is not None:
                 payload["state"] = int(relay != normally_open)
                 payload["relay"] = int(relay)
             self._mqtt.publish_status("pneumatic", name, payload=payload)
+        return registers
 
     def _publish_pneumatic_control_status(self) -> None:
         """xsphere/status/pneumatic_control
@@ -1380,9 +1475,12 @@ class PlcDriver(SensorDriver):
             return
         value_c = value_k - CELSIUS_TO_KELVIN
         self._pid_sp_expr[zone] = repr(value_k)
-        if self._interlock_tripped_was:
-            log.info("[plc] PID %s setpoint → %.2f K held: the PV interlock is "
-                     "tripped — written when it clears", zone, value_k)
+        self._journal_note(zone, setpoint_expr=repr(value_k))
+        if self._interlock_tripped_was or self._starting():
+            log.info("[plc] PID %s setpoint → %.2f K held: %s", zone, value_k,
+                     "the PV interlock is tripped — written when it clears"
+                     if self._interlock_tripped_was else
+                     "just started, LabJack readings not in yet — written when they are")
             return
         ok = self._write_float(_pid_reg(zone, "sp"), value_c)
         log.info("[plc] PID %s setpoint → %.2f K (%.2f °C): %s",
@@ -1450,6 +1548,7 @@ class PlcDriver(SensorDriver):
             dropped = self._pid_rescue_pending.pop(zone, None)
             if dropped is not None:
                 self._save_pid_rescue_locked()
+        self._journal_note(zone, mode_cmd=cmd_value)
         if dropped is not None:
             log.info("[plc] PID %s: operator mode command %r — the service no "
                      "longer re-requests Auto after its rescue", zone, mode)
@@ -1607,6 +1706,7 @@ class PlcDriver(SensorDriver):
             return
         expr = str(payload.get("expr", "")).strip()
         self._pid_sp_expr[zone] = expr
+        self._journal_note(zone, setpoint_expr=expr)
         log.info("[plc] PID %s setpoint expr ← %r", zone, expr or "(none)")
 
     def _on_pid_pv_expr_set(self, topic: str, payload: dict) -> None:
@@ -1616,6 +1716,7 @@ class PlcDriver(SensorDriver):
             return
         expr = str(payload.get("expr", "")).strip()
         self._pid_pv_expr[zone] = expr
+        self._journal_note(zone, pv_expr=expr)
         log.info("[plc] PID %s pv expr ← %r", zone, expr or "(none)")
 
     def _write_pid_expressions(self) -> None:
@@ -2137,3 +2238,409 @@ class PlcDriver(SensorDriver):
                      "ENABLED — open / close commands are now acted on" if want
                      else "DISABLED — open / close commands are now refused")
         self._publish_pneumatic_control_status()
+
+    # ------------------------------------------------------------------
+    # State continuity
+    #
+    # A restart of the Pi, of this service or of the PLC must leave the
+    # cryostat doing what it was doing (docs/plc-continuity.md).
+    #
+    #   journal    slowcontrol/plc_state.json (drivers/plc_continuity.py): the
+    #              setpoint and PV expressions — which only this service holds
+    #              — and a copy of the PLC settings that matter, kept level
+    #              with each poll and each operator command.  Read at start,
+    #              so the expressions carry on where they were.
+    #   first look the first poll after a start adopts what the PLC is doing.
+    #              A setpoint with no expression on record, or a plain number
+    #              changed at the PLC while the service was away, becomes the
+    #              setpoint on record — except the interlock's 3 K, which is
+    #              nobody's intent.  Nothing is written to the PLC for it.
+    #   markers    DS4491 / DF490 / C1990 hold known values, checked first
+    #              every poll.  A marker that is gone means the PLC came back
+    #              without that memory (a power cut without retention, a
+    #              program download that reset it): each setting on record
+    #              that now reads zero is written back — never one the PLC
+    #              came back holding — and each PID's mode is then checked.
+    #   grace      no LabJack reading in the first pv_startup_grace_s after a
+    #              start is not an interlock fault (_pv_trip_reasons); the
+    #              trip used to put SP = 3 K on every heater at every start.
+    #   heartbeat  DS4490 +1 each poll, and the settings the ladder's watchdog
+    #              rungs act on when it stops (DS4492-4494, DF491-494).
+    # ------------------------------------------------------------------
+
+    def _fallback_settings(self) -> dict:
+        """What the ladder should do without the Pi, from config, in the
+        form the registers hold it."""
+        cfg = self._config.plc
+        heater = str(cfg.pi_loss_heaters).strip().lower()
+        if heater not in cont.HEATER_MODES:
+            log.warning("[plc] plc.pi_loss_heaters %r is not off / plc_rtd — using off",
+                        cfg.pi_loss_heaters)
+            heater = "off"
+        backstop = str(cfg.ln2_backstop).strip().lower()
+        if backstop not in cont.BACKSTOP_MODES:
+            log.warning("[plc] plc.ln2_backstop %r is not off / pi_silent / always — "
+                        "using always", cfg.ln2_backstop)
+            backstop = "always"
+        if cfg.ln2_backstop_open_above_k <= cfg.ln2_backstop_close_below_k:
+            log.warning("[plc] plc.ln2_backstop_open_above_k (%.1f K) is not above "
+                        "ln2_backstop_close_below_k (%.1f K)",
+                        cfg.ln2_backstop_open_above_k, cfg.ln2_backstop_close_below_k)
+        watchdog_s = int(round(min(max(float(cfg.pi_watchdog_s), 5.0), 3600.0)))
+        return {
+            "names": {"pi_loss_heaters": heater, "ln2_backstop": backstop,
+                      "pi_watchdog_s": watchdog_s},
+            "ds": {cont.DS_PI_LOSS_HEATER: cont.HEATER_MODES[heater],
+                   cont.DS_WATCHDOG_S:     watchdog_s,
+                   cont.DS_BACKSTOP_MODE:  cont.BACKSTOP_MODES[backstop]},
+            "df": {cont.DF_BACKSTOP_OPEN_C:  cfg.ln2_backstop_open_above_k - CELSIUS_TO_KELVIN,
+                   cont.DF_BACKSTOP_CLOSE_C: cfg.ln2_backstop_close_below_k - CELSIUS_TO_KELVIN,
+                   cont.DF_BACKSTOP_MAX_S:   float(cfg.ln2_backstop_max_open_s),
+                   cont.DF_BACKSTOP_GAP_S:   float(cfg.ln2_backstop_min_gap_s)},
+            "logged": set(),
+        }
+
+    def _starting(self) -> bool:
+        """Inside the start-up grace, with a LabJack channel not heard from yet."""
+        return (time.monotonic() < self._grace_until
+                and any(self._labjack_rtd_ts.get(ch) is None for ch in REG_LABJACK_RTD_WRITE))
+
+    def _journal_note(self, zone: str, **fields) -> None:
+        """An operator's setting for one PID zone, onto the journal; the next
+        poll saves it.  Called from the MQTT thread and the poll thread."""
+        with self._journal_lock:
+            entry = self._journal.pid(zone)
+            for key, value in fields.items():
+                if self._journal.set(entry, key, value):
+                    self._journal_dirty = True
+
+    def _save_journal(self) -> None:
+        with self._journal_lock:
+            if not self._journal_dirty:
+                return
+            self._journal_dirty = not self._journal.save()      # retried next poll
+
+    def _continuity_check(self) -> Optional[dict]:
+        """Read the three markers (and the rest of their blocks), restore what
+        a lost memory class held, adopt the PLC's setpoints on the first look
+        after a start, and (re)write the markers.  Returns the blocks read,
+        for _continuity_finish, or None if they could not be read (then
+        nothing is restored or adopted this poll)."""
+        ds = self._read_ints(_ds(cont.DS_FIRST), cont.DS_COUNT)
+        df = self._read_floats(_df(cont.DF_FIRST), cont.DF_COUNT)
+        c = self._read_coils(_c(cont.C_FIRST), cont.C_COUNT)
+        if ds is None or df is None or c is None:
+            self._memory = {"ds": "unknown", "df": "unknown", "c": "unknown"}
+            return None
+        with self._journal_lock:
+            written = bool(self._journal.data.get("markers_written"))
+        memory = {
+            "ds": cont.marker_state(ds[cont.DS_MARKER - cont.DS_FIRST], cont.MARKER_DS, written),
+            "df": cont.marker_state(df[cont.DF_MARKER - cont.DF_FIRST], cont.MARKER_DF, written),
+            "c":  cont.marker_state(c[cont.C_MARKER - cont.C_FIRST], True, written),
+        }
+        lost = [k for k in ("ds", "df", "c") if memory[k] == "lost"]
+        if lost:
+            self._restore(lost)
+        if not self._first_look_done:
+            if not written:
+                log.info("[plc] first look at this PLC's memory markers (DS%d / DF%d / "
+                         "C%d): its present state is adopted, and from now on a "
+                         "restart that loses memory is restored from %s",
+                         cont.DS_MARKER, cont.DF_MARKER, cont.C_MARKER, self._journal.path)
+            self._adopt_setpoints(df_kept=memory["df"] != "lost")
+            self._first_look_done = True        # only once it has gone through
+        if memory["ds"] != "intact":
+            self._write_int(_ds(cont.DS_MARKER), cont.MARKER_DS)
+        if memory["df"] != "intact":
+            self._write_float(_df(cont.DF_MARKER), cont.MARKER_DF)
+        if memory["c"] != "intact":
+            self._write_coil(_c(cont.C_MARKER), True)
+        if not written:
+            with self._journal_lock:
+                self._journal.data["markers_written"] = True
+                self._journal_dirty = True
+        self._memory = memory
+        return {"ds": ds, "df": df, "c": c, "lost": lost}
+
+    def _adopt_setpoints(self, df_kept: bool) -> None:
+        """First look after a start.  The PLC's setpoint becomes the one on
+        record where the record has none, or has a plain number the PLC no
+        longer holds (changed at the PLC while the service was away).  A live
+        expression carries on; the interlock's SP is nobody's intent; and
+        after lost DF memory the journal is the record, not the zeros."""
+        if not df_kept:
+            return
+        surrogate_k = self._config.plc.sp_safe_surrogate_k
+        for zone in _PID_BLOCKS:
+            sp_c = self._read_float(_pid_reg(zone, "sp"))
+            if sp_c is None or not math.isfinite(sp_c):
+                continue
+            sp_k = sp_c + CELSIUS_TO_KELVIN
+            if abs(sp_k - surrogate_k) < 0.05:
+                continue
+            expr = self._pid_sp_expr.get(zone, "")
+            const = cont.constant_of(expr) if expr else None
+            if expr and const is None:
+                continue                            # a live expression carries on
+            if const is not None and abs(const - sp_k) < 0.05:
+                continue                            # the PLC holds what is on record
+            new = repr(round(sp_k, 3))
+            self._pid_sp_expr[zone] = new
+            self._journal_note(zone, setpoint_expr=new)
+            if expr:
+                log.warning("[plc] PID %s: the setpoint was changed at the PLC to %.2f K "
+                            "while this service was away (on record: %s K) — adopted",
+                            zone, sp_k, expr)
+            else:
+                log.info("[plc] PID %s: no setpoint on record — adopted the PLC's "
+                         "%.2f K", zone, sp_k)
+
+    def _restore(self, lost: List[str]) -> None:
+        """The PLC came back without some of its memory.  Write back each
+        setting on record that now reads zero; leave alone every value it did
+        come back with.  Not restored, on purpose: an LN2 fill valve's
+        desired state (a fill in progress is not resumed blind — autofill
+        and the backstop decide), and anything this service rewrites every
+        poll anyway (setpoint and PV expressions, mirrors, level)."""
+        cfg = self._config.plc
+        with self._journal_lock:
+            saved_utc = self._journal.data.get("saved_utc")
+            pid_rec = json.loads(json.dumps(self._journal.data["pid"]))
+            valve_rec = json.loads(json.dumps(self._journal.data["valve"]))
+            pneu_rec = dict(self._journal.data["pneumatic"])
+        done: List[str] = []
+        if "df" in lost:
+            for zone in _PID_BLOCKS:
+                saved = pid_rec.get(zone, {})
+                block = self._read_floats(_df(_PID_BLOCKS[zone]), _PID_DF_READ)
+                if block is None:
+                    continue
+                for field in ("kp", "ki", "kd", "co_lo", "co_hi"):
+                    if cont.fills(block[_PID_OFF[field]], saved.get(field)):
+                        if self._write_float(_pid_reg(zone, field), float(saved[field])):
+                            done.append(f"{zone} {field} {float(saved[field]):g}")
+                if block[_PID_OFF["sp"]] == 0.0 and not self._pid_sp_expr.get(zone):
+                    # 0 °C is 273 K: under a cold PV that is a full-on heater.
+                    if self._write_float(_pid_reg(zone, "sp"),
+                                         cfg.sp_safe_surrogate_k - CELSIUS_TO_KELVIN):
+                        done.append(f"{zone} SP {cfg.sp_safe_surrogate_k:g} K "
+                                    "(no setpoint on record)")
+                if cont.fills(self._read_float(REG_PID_MODE_CMD[zone]), saved.get("mode_cmd")):
+                    if self._write_float(REG_PID_MODE_CMD[zone], 1.0):
+                        done.append(f"{zone} mode command Auto")
+        if "ds" in lost:
+            for vessel, flags in valve_rec.items():
+                for key in ("auto_open", "auto_close"):
+                    reg = REG_VALVE.get(f"{vessel}_{key}")
+                    if reg is not None and cont.fills(self._read_int(reg), flags.get(key)):
+                        if self._write_int(reg, 1):
+                            done.append(f"{vessel} {key} on")
+            if cfg.restore_pneumatic:
+                for name, value in pneu_rec.items():
+                    valve = PNEUMATIC_VALVES.get(name)
+                    if valve is None:
+                        continue
+                    addr, _coil, normally_open = valve
+                    if cont.fills(self._read_int(addr), value):
+                        if self._write_int(addr, int(value)):
+                            done.append(f"gas valve {name} "
+                                        f"{'closed' if normally_open else 'open'}")
+            for zone in _PID_BLOCKS:
+                ms = pid_rec.get(zone, {}).get("sample_ms")
+                addr = _ds(_PID_DS_BLOCKS[zone] + 5)
+                if cont.fills(self._read_int(addr), ms):
+                    if self._write_int(addr, int(ms)):
+                        done.append(f"{zone} sample time {int(ms)} ms")
+        if "df" in lost or "c" in lost:
+            # The mode bits live in C, the mode command in DF: once the PLC
+            # has scanned, check each loop is in the mode on record.
+            self._mode_check_at = time.monotonic() + MODE_CHECK_DELAY_S
+        record = {"utc": _utc_now(), "lost": list(lost), "restored": done,
+                  "journal_saved_utc": saved_utc}
+        with self._journal_lock:
+            self._journal.data["last_restore"] = record
+            self._journal_dirty = True
+        names = {"ds": "DS (integer)", "df": "DF (float)", "c": "C (relay)"}
+        log.log(logging.ERROR if ("ds" in lost or "df" in lost) else logging.WARNING,
+                "[plc] the PLC came back without its %s memory (a power cut without "
+                "retention, or a program download) — %s",
+                " + ".join(names[k] for k in lost),
+                f"restored from the journal of {saved_utc or '?'}: " + "; ".join(done)
+                if done else "nothing on record needed writing back")
+        self._mqtt.publish("xsphere/alerts/plc_memory_lost",
+                           {"rule": "plc_memory_lost", **record, "timestamp": time.time()},
+                           qos=1, retain=True)
+
+    def _continuity_finish(self, marks: Optional[dict], pid: Dict[str, dict],
+                           valves: Dict[str, dict], pneumatic: Optional[Dict[str, int]],
+                           tripped: bool) -> None:
+        """End of a poll: the heartbeat, the ladder's fallback settings, the
+        ladder's counters, the journal brought level with what was read, the
+        mode check after a restore, and the status."""
+        if marks is not None:
+            ds = marks["ds"]
+            if self._heartbeat == 0:
+                self._heartbeat = ds[cont.DS_HEARTBEAT - cont.DS_FIRST] % cont.HEARTBEAT_MAX
+            self._heartbeat = self._heartbeat % cont.HEARTBEAT_MAX + 1
+            self._write_int(_ds(cont.DS_HEARTBEAT), self._heartbeat)
+            self._write_fallback(marks)
+            self._watch_ladder(marks)
+            self._sync_journal(marks["lost"], pid, valves, pneumatic)
+        if self._mode_check_at is not None and time.monotonic() >= self._mode_check_at:
+            self._mode_check_at = None
+            self._check_modes(pid)
+        if (not self._grace_noted
+                and all(self._labjack_rtd_ts.get(ch) is not None for ch in REG_LABJACK_RTD_WRITE)):
+            self._grace_noted = True
+            log.info("[plc] LabJack readings in after the start — the PV interlock "
+                     "judges them from here (no trip at start)")
+        self._save_journal()
+        self._publish_continuity_status()
+
+    _FALLBACK_LABELS = {
+        cont.DS_PI_LOSS_HEATER:   "heaters while the Pi is silent",
+        cont.DS_WATCHDOG_S:       "Pi watchdog, s",
+        cont.DS_BACKSTOP_MODE:    "LN2 backstop mode",
+        cont.DF_BACKSTOP_OPEN_C:  "backstop opens above, °C",
+        cont.DF_BACKSTOP_CLOSE_C: "backstop closes below, °C",
+        cont.DF_BACKSTOP_MAX_S:   "backstop longest fill, s",
+        cont.DF_BACKSTOP_GAP_S:   "backstop shortest gap, s",
+    }
+
+    def _write_fallback(self, marks: dict) -> None:
+        """Keep the ladder's fallback settings (config) in their registers."""
+        fb = self._fallback
+        for n, want in fb["ds"].items():
+            if marks["ds"][n - cont.DS_FIRST] != want and self._write_int(_ds(n), want):
+                if (n, want) not in fb["logged"]:
+                    fb["logged"].add((n, want))
+                    log.info("[plc] DS%d ← %d (%s)", n, want, self._FALLBACK_LABELS[n])
+        for n, want in fb["df"].items():
+            have = marks["df"][n - cont.DF_FIRST]
+            if have is not None and math.isfinite(have) and abs(have - want) <= 1e-3:
+                continue
+            if self._write_float(_df(n), want) and (n, want) not in fb["logged"]:
+                fb["logged"].add((n, want))
+                log.info("[plc] DF%d ← %g (%s)", n, want, self._FALLBACK_LABELS[n])
+
+    def _watch_ladder(self, marks: dict) -> None:
+        """The watchdog rungs' own registers: their version, whether they have
+        the Pi as silent right now, and what they counted while it was."""
+        ds, c = marks["ds"], marks["c"]
+        now = {"version":        ds[cont.DS_LADDER_VERSION - cont.DS_FIRST],
+               "pi_silent":      int(bool(c[cont.C_PI_SILENT - cont.C_FIRST])),
+               "watchdog_trips": ds[cont.DS_WATCHDOG_TRIPS - cont.DS_FIRST],
+               "backstop_fills": ds[cont.DS_BACKSTOP_FILLS - cont.DS_FIRST]}
+        with self._journal_lock:
+            seen = self._journal.data["ladder"]
+            for key, what in (("watchdog_trips", "Pi-silent episode"),
+                              ("backstop_fills", "RTD4 backstop fill")):
+                old, new = seen.get(key), now[key]
+                if isinstance(old, int) and new > old and "ds" not in marks["lost"]:
+                    log.warning("[plc] the PLC's watchdog rungs counted %d %s(s) since the "
+                                "last look (total %d)", new - old, what, new)
+                if self._journal.set(seen, key, new):
+                    self._journal_dirty = True
+            if self._journal.set(seen, "version", now["version"]):
+                self._journal_dirty = True
+                log.info("[plc] ladder watchdog rungs: %s", f"version {now['version']}"
+                         if now["version"] else "not installed (DS4495 = 0)")
+        self._ladder = now
+
+    def _sync_journal(self, lost: List[str], pid: Dict[str, dict], valves: Dict[str, dict],
+                      pneumatic: Optional[Dict[str, int]]) -> None:
+        """Bring the journal level with this poll's readings — the PLC's own
+        settings, whoever changed them.  Not for a memory class found lost this
+        poll: a restore that did not take must not put zeros on record."""
+        with self._journal_lock:
+            j = self._journal
+            changed = False
+            if "df" not in lost:
+                for zone, r in pid.items():
+                    entry = j.pid(zone)
+                    for key in ("kp", "ki", "kd", "co_lo", "co_hi"):
+                        v = r.get(key)
+                        if v is not None and math.isfinite(v):
+                            changed |= j.set(entry, key, round(float(v), 6))
+                    cmd = r.get("mode_cmd")
+                    if cmd is not None and math.isfinite(cmd):
+                        for m in (0, 1):
+                            if abs(cmd - m) < 0.01:
+                                changed |= j.set(entry, "mode_cmd", m)
+            if "ds" not in lost:
+                for zone, r in pid.items():
+                    if r.get("sample_s"):
+                        changed |= j.set(j.pid(zone), "sample_ms", int(round(r["sample_s"] * 1000)))
+                for vessel, v in valves.items():
+                    entry = j.valve(vessel)
+                    for key in ("auto_open", "auto_close"):
+                        if v.get(key) is not None:
+                            changed |= j.set(entry, key, int(v[key]))
+                for name, reg in (pneumatic or {}).items():
+                    changed |= j.set(j.data["pneumatic"], name, int(reg))
+            if changed:
+                self._journal_dirty = True
+
+    def _check_modes(self, pid: Dict[str, dict]) -> None:
+        """After a restore that touched the modes' memory: is each loop in the
+        mode on record?  The mode rung acts on a change of DF175/177/179, so a
+        loop that came back in the wrong mode with its command already right
+        gets the same pulse an operator would give it.  An operator's mode
+        command meanwhile wins (_pulse_auto)."""
+        with self._journal_lock:
+            want = {z: self._journal.pid(z).get("mode_cmd") for z in _PID_BLOCKS}
+        for zone, r in pid.items():
+            ind = r.get("mode_ind")
+            if want.get(zone) == 1 and ind == "manual":
+                with self._pid_rescue_lock:
+                    seq0 = self._pid_mode_cmds[zone]
+                result = self._pulse_auto(zone, seq0)
+                log.warning("[plc] PID %s came back in Manual after the PLC restart and "
+                            "Auto is on record — Auto requested again: %s", zone, result)
+            elif want.get(zone) == 0 and ind == "auto":
+                cmd = REG_PID_MODE_CMD[zone]
+                self._write_float(cmd, 1.0)
+                time.sleep(2 * PID_RESCUE_STEP_S)
+                ok = self._write_float(cmd, 0.0)
+                log.warning("[plc] PID %s came back in Auto after the PLC restart and "
+                            "Manual is on record — Manual requested again: %s",
+                            zone, "OK" if ok else "FAIL")
+
+    def _publish_continuity_status(self, force: bool = False) -> None:
+        """xsphere/status/plc_continuity (retained): memory verdicts, the
+        journal, the last restore, the ladder's side and the fallback
+        settings.  On change, and every CONTINUITY_STATUS_EVERY_S."""
+        now = time.monotonic()
+        cfg = self._config.plc
+        with self._journal_lock:
+            j = self._journal
+            payload = {
+                "memory": dict(self._memory),
+                "journal": {"file": j.path, "loaded": j.loaded,
+                            "saved_utc": j.data.get("saved_utc"), "error": j.save_error},
+                "last_restore": j.data.get("last_restore"),
+            }
+        payload["ladder"] = dict(self._ladder) if self._ladder else None
+        payload["fallback"] = {
+            "pi_loss_heaters":        self._fallback["names"]["pi_loss_heaters"],
+            "pi_watchdog_s":          self._fallback["names"]["pi_watchdog_s"],
+            "ln2_backstop":           self._fallback["names"]["ln2_backstop"],
+            "backstop_open_above_k":  cfg.ln2_backstop_open_above_k,
+            "backstop_close_below_k": cfg.ln2_backstop_close_below_k,
+            "backstop_max_open_s":    cfg.ln2_backstop_max_open_s,
+            "backstop_min_gap_s":     cfg.ln2_backstop_min_gap_s,
+        }
+        key = json.dumps(payload, sort_keys=True, default=str)
+        payload["starting_s"] = round(self._grace_until - now, 1) if self._starting() else 0.0
+        payload["heartbeat"] = self._heartbeat
+        if (not force and key == self._continuity_last
+                and now - self._continuity_published_at < CONTINUITY_STATUS_EVERY_S):
+            return
+        self._continuity_last = key
+        self._continuity_published_at = now
+        self._mqtt.publish_status("plc_continuity", payload=payload)
+
+
+def _exprs_text(exprs: Dict[str, str]) -> str:
+    return ", ".join(f"{z} {e!r}" for z, e in exprs.items() if e) or "none"
