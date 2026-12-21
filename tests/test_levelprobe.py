@@ -358,11 +358,12 @@ def test_shipped_config_and_registry():
         assert "xsphere/sensors/level_probe/cryostat" in fh.read()
 
 
-def test_plc_driver_writes_voltage_and_age(monkeypatch):
+def test_plc_driver_writes_voltage_and_age(monkeypatch, tmp_path):
     plc = pytest.importorskip("slowcontrol.drivers.plc")    # needs pymodbus
     clock = Clock()
     monkeypatch.setattr(plc.time, "monotonic", clock.monotonic)
-    driver = plc.PlcDriver(ServiceConfig(), FakeMqtt())
+    driver = plc.PlcDriver(ServiceConfig(), FakeMqtt(),
+                           state_path=str(tmp_path / "plc_state.json"))
     writes = {}
     monkeypatch.setattr(driver, "_write_float",
                         lambda addr, value: writes.__setitem__(addr, value) or True)

@@ -149,7 +149,8 @@ class Rig:
         """A (re)start of the service: a new driver on a new broker session."""
         self.mqtt.subs = [s for s in self.mqtt.subs if getattr(s[1], "__self__", None)
                           is not self.driver]
-        self.driver = PlcDriver(self.config, self.mqtt)
+        self.driver = PlcDriver(self.config, self.mqtt,
+                                state_path=str(self.tmp_path / "plc_state.json"))
         self.driver._interlock_path = str(self.tmp_path / "pv_interlock.json")
         self.driver.connect()
         return self.driver
@@ -201,7 +202,10 @@ def test_commands_are_refused_while_disabled(rig):
     rig.driver.poll()
     assert rig.mqtt.last["xsphere/status/pneumatic/pump"] == {"desired": 0, "state": 0, "relay": 0}
     rig.valve("ballast", 0)
-    assert rig.plc.writes == [] and rig.status()["refused"] == 2
+    # (A poll writes the heartbeat and memory markers — never a gas valve.)
+    valve_regs = {ds for ds, _y, _no in PNEUMATIC_VALVES.values()}
+    assert [w for w in rig.plc.writes if w[0] in valve_regs] == []
+    assert rig.status()["refused"] == 2
     assert rig.status()["last_refused"]["valve"] == "ballast"
 
 

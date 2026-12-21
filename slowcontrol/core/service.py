@@ -200,10 +200,12 @@ class SlowControlService:
             # because heartbeats from other threads keep flowing. Exit so
             # systemd restarts every thread fresh.
             #
-            # Both exit paths are safe: the LJ→PLC mirror interlock in
-            # PlcDriver writes safe surrogates on each poll, so a service
-            # restart can't release a runaway heater (the interlock trips
-            # immediately on startup because no LJ data has arrived yet).
+            # Both exit paths are safe: after a restart PlcDriver writes no
+            # setpoint or PV until every LabJack channel has reported, so it
+            # can't release a heater onto a blind PV; and if they have not
+            # reported within plc.pv_startup_grace_s the PV interlock trips
+            # (SP = 3 K, OUT = 0).  The setpoints themselves come back from
+            # slowcontrol/plc_state.json (docs/plc-continuity.md).
             if driver_watchdog_s > 0:
                 for driver in self._drivers:
                     if not driver.is_polling:

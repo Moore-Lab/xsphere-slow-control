@@ -84,6 +84,29 @@ class PlcConfig:
     # the loop is in Auto.  Off until the acceptance test in
     # docs/pid-windup.md shows the PLC takes a Bias write in Auto.
     pid_integrator_guard:     bool = False
+    # State continuity (docs/plc-continuity.md).  No LabJack reading in this
+    # long after a start is not yet a PV-interlock fault: tripping at once put
+    # SP = 3 K on every heater at every restart.
+    pv_startup_grace_s:       float = 30.0
+    # After the PLC comes back without its DS memory, also put the gas valves
+    # (DS151-153) back as they were on record.
+    restore_pneumatic:        bool = True
+    # For the ladder's watchdog rungs (registers DS4490-4497, DF490-494):
+    # the heartbeat unchanged this long = the Pi is silent;
+    pi_watchdog_s:            float = 60.0
+    # then the heaters: "off", or "plc_rtd" (regulate on the PLC's own RTDs —
+    # once they read right);
+    pi_loss_heaters:          str = "off"
+    # and the RTD4 backstop fill of the cryostat (XV3): "off", "pi_silent"
+    # (only while the Pi is silent) or "always" — open above
+    # ln2_backstop_open_above_k on the LN2-vessel base RTD, close below
+    # ln2_backstop_close_below_k or after ln2_backstop_max_open_s, at most one
+    # fill per ln2_backstop_min_gap_s.
+    ln2_backstop:                str = "always"
+    ln2_backstop_open_above_k:   float = 135.0
+    ln2_backstop_close_below_k:  float = 110.0
+    ln2_backstop_max_open_s:     float = 600.0
+    ln2_backstop_min_gap_s:      float = 1200.0
 
 
 @dataclass
@@ -318,6 +341,16 @@ class ServiceConfig:
 # Loader
 # ---------------------------------------------------------------------------
 
+def _word(value) -> str:
+    """A one-word setting (off / on / always …).  YAML 1.1 reads a bare off /
+    no as False and on / yes as True, so put those back as the words."""
+    if value is False:
+        return "off"
+    if value is True:
+        return "on"
+    return str(value).strip().lower()
+
+
 def load(path: str = "config.yaml") -> ServiceConfig:
     """Load configuration from YAML file, falling back to defaults."""
     if not os.path.exists(path):
@@ -367,6 +400,20 @@ def load(path: str = "config.yaml") -> ServiceConfig:
             pid_stuck_off_remedy=str(p.get("pid_stuck_off_remedy", cfg.plc.pid_stuck_off_remedy)).strip().lower(),
             pid_rescue_holdoff_s=float(p.get("pid_rescue_holdoff_s", cfg.plc.pid_rescue_holdoff_s)),
             pid_integrator_guard=bool(p.get("pid_integrator_guard", cfg.plc.pid_integrator_guard)),
+            pv_startup_grace_s=float(p.get("pv_startup_grace_s", cfg.plc.pv_startup_grace_s)),
+            restore_pneumatic=bool(p.get("restore_pneumatic", cfg.plc.restore_pneumatic)),
+            pi_watchdog_s=float(p.get("pi_watchdog_s", cfg.plc.pi_watchdog_s)),
+            # YAML reads a bare `off` as False; take it as meant.
+            pi_loss_heaters=_word(p.get("pi_loss_heaters", cfg.plc.pi_loss_heaters)),
+            ln2_backstop=_word(p.get("ln2_backstop", cfg.plc.ln2_backstop)),
+            ln2_backstop_open_above_k=float(p.get("ln2_backstop_open_above_k",
+                                                  cfg.plc.ln2_backstop_open_above_k)),
+            ln2_backstop_close_below_k=float(p.get("ln2_backstop_close_below_k",
+                                                   cfg.plc.ln2_backstop_close_below_k)),
+            ln2_backstop_max_open_s=float(p.get("ln2_backstop_max_open_s",
+                                                cfg.plc.ln2_backstop_max_open_s)),
+            ln2_backstop_min_gap_s=float(p.get("ln2_backstop_min_gap_s",
+                                               cfg.plc.ln2_backstop_min_gap_s)),
         )
 
     if "omega" in raw:

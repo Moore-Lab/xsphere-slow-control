@@ -42,3 +42,7 @@ aicontrol/test-state/
 # Editor / OS
 *.swp
 .DS_Store
+
+# The PLC driver's journal of operator settings (drivers/plc_continuity.py).
+slowcontrol/plc_state.json
+slowcontrol/plc_state.json.tmp

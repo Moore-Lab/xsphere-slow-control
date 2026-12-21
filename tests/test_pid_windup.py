@@ -312,6 +312,7 @@ class Rig:
             setattr(self.config.plc, k, v)
         self.tmp_path = tmp_path
         self.rescue_path = tmp_path / "pid_rescue.json"
+        self.state_path = tmp_path / "plc_state.json"
         self.rtd_k = {1: 165.0, 2: 165.0, 3: 165.0}
         self.lj_alive = True
         self.plant = {}                 # zone → K/min per % of output above 30 %
@@ -323,7 +324,8 @@ class Rig:
         self.mqtt.subs = [s for s in self.mqtt.subs
                           if getattr(s[1], "__self__", None) is not self.driver]
         self.driver = plc_mod.PlcDriver(self.config, self.mqtt,
-                                        pid_rescue_path=str(self.rescue_path))
+                                        pid_rescue_path=str(self.rescue_path),
+                                        state_path=str(self.state_path))
         self.driver._interlock_path = str(self.tmp_path / "pv_interlock.json")
         self.driver.connect()
         return self.driver
@@ -727,11 +729,13 @@ def test_the_old_pv_leg_is_what_wound_it(monkeypatch, tmp_path):
     assert rig.plc.co("bottom") == 0.0
 
 
-def test_tonight_replayed_a_restart_then_setpoints_re_sent(rig):
-    """02:16 restart → trip → clear with no expressions (SP held at 3 K, the
-    heater off, PV sinking 1 K/min) → setpoints and PV sources re-sent 90 s
-    later with the PV already under SP: the heater comes back within two
-    samples, with the integrator where it was."""
+def test_tonight_replayed_a_restart_keeps_the_setpoints(rig):
+    """02:16 restart during the backup: the LabJack feed gone (trip, SP 3 K),
+    then slowcontrol restarts.  It used to come back with no expressions — SP
+    held at 3 K and the heater off until someone re-sent them (90 s later that
+    night; never, on 2026-12-06).  The journal (docs/plc-continuity.md) now
+    brings them back: SP 165 K again as soon as the feed is, the PV fed again,
+    no rescue needed and the integrator where it was."""
     rig.expressions()
     rig.rtd_k[2] = 165.5
     rig.tick(3)
@@ -740,14 +744,15 @@ def test_tonight_replayed_a_restart_then_setpoints_re_sent(rig):
     rig.tick(30)
     rig.lj_alive = False                            # MQTT down for the backup
     rig.tick(20)
-    rig.start()                                     # slowcontrol restarts: expressions gone
+    assert rig.plc.get("bottom", 0) == pytest.approx(3.0 - C0)    # tripped
+    rig.start()                                     # slowcontrol restarts
     rig.lj_alive = True
-    rig.tick(90)
-    assert rig.plc.get("bottom", 0) == pytest.approx(3.0 - C0)
-    assert rig.rtd_k[2] < 164.0                     # cooling with the heater off
-    rig.expressions()
-    rig.tick(int(2 * GAINS["bottom"][3]) + 2)
-    assert rig.plc.co("bottom") > 0.5
+    rig.tick(3)
+    assert rig.plc.get("bottom", 0) == pytest.approx(165.0 - C0)
+    s = rig.status("bottom")
+    assert (s["setpoint_expr"], s["pv_expr"]) == ("165", "rtd2")
+    rig.tick(60)
+    assert rig.plc.get("bottom", 11) == pytest.approx(rig.rtd_k[2] - C0, abs=0.05)
     assert rig.plc.bias("bottom") > 0.0
     assert cmd_writes(rig) == []                    # no rescue was needed
 
