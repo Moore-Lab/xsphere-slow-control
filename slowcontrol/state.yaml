@@ -229,6 +229,92 @@ groups:
       period_s: 5.0
       avg_windows_s: [300]
 
+  # ── LN₂ supply dewar on its platform scale (drivers/scale.py) ───────────
+  # The scale is asked once a second.  `scale_gross_*` and `scale_ln_*` are
+  # the once-a-minute values that also go to the DB: the median of the
+  # minute's stable readings (somebody stepping on the platform moves
+  # nothing), and that minus the tare.  A minute with too few stable readings
+  # carries none, so those rows go stale rather than show a crowded platform.
+  # `scale_live_*` is the latest single reading (nothing while the scale is
+  # in motion).  The tare is the dewar's printed tare, entered in either unit;
+  # both rows show it in their own unit and both take a new one.
+  scale:
+    scale_connected:
+      kind: binary
+      label: "LN₂ dewar scale answering"
+      source: {topic: xsphere/status/scale/ln_dewar, key: connected}
+      period_s: 5.0
+    scale_stable:
+      kind: binary
+      label: "LN₂ dewar scale reading stable (not in motion)"
+      source: {topic: xsphere/status/scale/ln_dewar, key: stable}
+      period_s: 5.0
+    scale_live_kg:
+      kind: analog
+      unit: kg
+      label: "LN₂ dewar — measured, live reading"
+      source: {topic: xsphere/status/scale/ln_dewar, key: reading_kg}
+      period_s: 2.0
+      avg_windows_s: []
+    scale_live_lb:
+      kind: analog
+      unit: lb
+      label: "LN₂ dewar — measured, live reading"
+      source: {topic: xsphere/status/scale/ln_dewar, key: reading_lb}
+      period_s: 2.0
+      avg_windows_s: []
+    scale_gross_kg:
+      kind: analog
+      unit: kg
+      label: "LN₂ dewar — measured (gross), 1-min median"
+      source: {topic: xsphere/sensors/scale/ln_dewar, key: gross_kg}
+      period_s: 60.0
+      avg_windows_s: []
+    scale_gross_lb:
+      kind: analog
+      unit: lb
+      label: "LN₂ dewar — measured (gross), 1-min median"
+      source: {topic: xsphere/sensors/scale/ln_dewar, key: gross_lb}
+      period_s: 60.0
+      avg_windows_s: []
+    scale_tare_kg:
+      kind: analog
+      unit: kg
+      label: "LN₂ dewar — tare (entered)"
+      source:  {topic: xsphere/status/scale/ln_dewar, key: tare_kg}
+      control: {topic: xsphere/commands/scale/ln_dewar/tare, payload: {value: $value, unit: kg}}
+      period_s: 5.0
+      avg_windows_s: []
+    scale_tare_lb:
+      kind: analog
+      unit: lb
+      label: "LN₂ dewar — tare (entered)"
+      source:  {topic: xsphere/status/scale/ln_dewar, key: tare_lb}
+      control: {topic: xsphere/commands/scale/ln_dewar/tare, payload: {value: $value, unit: lb}}
+      period_s: 5.0
+      avg_windows_s: []
+    scale_ln_kg:
+      kind: analog
+      unit: kg
+      label: "LN₂ in the dewar (gross − tare), 1-min median"
+      source: {topic: xsphere/sensors/scale/ln_dewar, key: ln_kg}
+      period_s: 60.0
+      avg_windows_s: []
+    scale_ln_lb:
+      kind: analog
+      unit: lb
+      label: "LN₂ in the dewar (gross − tare), 1-min median"
+      source: {topic: xsphere/sensors/scale/ln_dewar, key: ln_lb}
+      period_s: 60.0
+      avg_windows_s: []
+    scale_samples:
+      kind: analog
+      unit: readings
+      label: "LN₂ dewar scale — stable readings in the last minute"
+      source: {topic: xsphere/sensors/scale/ln_dewar, key: samples}
+      period_s: 60.0
+      avg_windows_s: []
+
   # ── Gas-handling pressures (Setra 225 manometers, GHS ESP32) ────────────
   pressure:
     p_xe_cube:

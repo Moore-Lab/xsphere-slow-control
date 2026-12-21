@@ -186,6 +186,28 @@ level_probe:
   v_ref: 3.3
   stale_s: 15.0
 
+# Platform scale under the LN₂ supply dewar (slowcontrol/drivers/scale.py).  A
+# Global Industrial indicator on RS-232, plugged into the Pi through a Prolific
+# PL2303 cable since 2026-12-21.  Asked for a weight once a second; one point a
+# minute (the median of the minute's stable readings) goes to the DB, with the
+# tare entered on the Control page and the LN₂ mass = gross − tare.
+scale:
+  enabled: true
+  # No port is named: the service asks each PL2303 adapter for a weight and
+  # takes the one that answers like the scale, so the cable can be in any socket.
+  port: auto
+  usb_id: "067b:23a3"      # which adapters to ask: Prolific PL2303
+  baud_rate: 9600
+  # The unit the INDICATOR is set to — its frames carry no unit, so this is the
+  # only way the numbers are known to be kg or lb.  Change it here if someone
+  # switches the indicator with its unit key.  kg per Lucas, 2026-12-21 (213.4 on
+  # the display then was 213.4 kg).
+  unit: kg
+  name: ln_dewar
+  window_s: 60             # one median per minute to the DB …
+  min_samples: 10          # … from at least this many stable readings
+  max_tare_kg: 1000
+
 autovalve:
   # LN2 autofill is owned by the PLC ladder (it reads the analog level
   # inputs and decides when/how to open/close XV1/XV2/XV3). The Python

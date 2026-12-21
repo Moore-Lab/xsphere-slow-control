@@ -9,7 +9,8 @@ Startup order
   1. MQTT connect
   2. Drivers start (PlcDriver polls Modbus registers and publishes sensor data;
      NgeDriver looks after the heater supply; TurbovacDriver reads the turbo
-     pumps; LevelProbeDriver reads the cryostat LN level probe's USB serial)
+     pumps; LevelProbeDriver reads the cryostat LN level probe's USB serial;
+     ScaleDriver weighs the LN₂ supply dewar)
   3. StateStore start (subscribes to every source topic in state.yaml; the
      subscriptions catch the retained status messages before the controllers
      start, and the consolidated snapshot is republished from then on)
@@ -47,6 +48,7 @@ from slowcontrol.drivers.levelprobe import LevelProbeDriver
 from slowcontrol.drivers.nge import NgeDriver
 from slowcontrol.drivers.omega import OmegaDriver
 from slowcontrol.drivers.plc import PlcDriver
+from slowcontrol.drivers.scale import ScaleDriver
 from slowcontrol.drivers.turbovac import TurbovacDriver
 from slowcontrol.state import SchemaError, default_schema_path, load_state_schema
 from slowcontrol.state.store import StateStore
@@ -104,6 +106,8 @@ class SlowControlService:
             self._drivers.append(TurbovacDriver(self._config, self._mqtt))
         if self._config.level_probe.enabled:
             self._drivers.append(LevelProbeDriver(self._config, self._mqtt))
+        if self._config.scale.enabled:
+            self._drivers.append(ScaleDriver(self._config, self._mqtt))
         for driver in self._drivers:
             driver.start()
         log.info("Drivers started")

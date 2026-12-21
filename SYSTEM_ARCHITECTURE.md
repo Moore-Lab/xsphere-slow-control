@@ -401,6 +401,11 @@ xsphere/sensors/level/{vessel}                          {"raw": <f>, "filtered":
     vessel : cryostat | primary_xe | ballast    (FDC1004, pF; scaling done in Python)
 xsphere/sensors/level_probe/{vessel}                    {"voltage_v","pwm","count"}   cryostat LN2 level probe read over USB by the Pi (every ~3.5 s);
                                                         voltage_v goes to PLC DF333.  Link state: xsphere/status/level_probe/{vessel} (retained)
+xsphere/sensors/scale/{name}                            {"gross_kg","gross_lb","tare_kg","tare_lb","ln_kg","ln_lb","samples","unstable"}
+                                                        LN2 supply dewar on its platform scale (ScaleDriver, RS-232 → PL2303 → Pi), once a minute:
+                                                        gross = median of the minute's stable readings, ln = gross − tare.  name : ln_dewar.
+                                                        Live reading + tare: xsphere/status/scale/{name} (retained, 1 Hz).
+                                                        Tare: xsphere/commands/scale/{name}/tare {"value", "unit": "kg"|"lb"}
 xsphere/sensors/turbo/{pump}                            {"state","frequency_hz","setpoint_hz","current_a","voltage_v","power_w",
                                                          "motor_temp_c","bearing_temp_c","converter_temp_c","drive_on","normal","turning",
                                                          "accelerating","decelerating","fault","warning","remote","status_word",

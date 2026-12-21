@@ -22,6 +22,10 @@ xenon cryostat used in levitated-particle physics experiments.
   one on the outer vacuum, each over its USB port: speed, current, power,
   temperatures, state, warnings and the pump's own error memory, plus on / off
   from the Control page. Start and stop are all it can send
+- **Weighs the LN₂ supply dewar** — the platform scale under it, over RS-232:
+  one point a minute to the database (the median of that minute's readings,
+  so stepping on the platform does not count), with the dewar's tare and the
+  LN₂ mass, in kg and lb
 - **Holds a centralized state view** — the StateStore subscribes to every
   source topic, computes per-state freshness + moving averages + derived
   quantities, and republishes a consolidated snapshot on
@@ -96,6 +100,14 @@ Every control widget shows the **current** value of the thing it controls next t
 - Stopping the slow-control service leaves the supply exactly as it is.
 - While the supply is unreachable (`⚠ NOT CONNECTED`), `off` is remembered — the channel stays off when the supply returns — and `on` and setpoint changes are refused rather than queued.
 - Each control is also a Sequencer target. `nge.resource: sim` in `config.yaml` runs all of this against a built-in simulated supply.
+
+**LN₂ dewar — scale** (Global Industrial platform scale under the LN₂ supply dewar, RS-232 into the Pi)
+
+- **New dewar:** zero the scale at its indicator with nothing on it, roll the dewar on, type the tare printed on the dewar into `dewar tare`, pick the unit it is printed in (`lb` / `kg`) and press `set tare`. The card shows measured, tare and LN₂ (= measured − tare) in both kg and lb. The tare stays until the next one is set, through restarts too (`slowcontrol/scale_state.json`); a negative, absurd (> `scale.max_tare_kg`) or unit-less value is refused and the card says why.
+- The tare can be set from anywhere that can reach the web panel — the DAQ included — with `POST http://xbox-pi:8088/api/cmd` `{"topic": "xsphere/commands/scale/ln_dewar/tare", "payload": {"value": 117.5, "unit": "kg"}}`. The registry states `scale_tare_kg` / `scale_tare_lb` carry the same command as their `control`, so anything that sets states from `/api/state` finds it there.
+- The scale is asked for a weight once a second; `live` is that single reading (`in motion` while the platform is moving). Once a minute, on the minute, the **median** of the minute's stable readings goes to the database (measurement `scale`: `gross_kg`, `gross_lb`, `tare_kg`, `tare_lb`, `ln_kg`, `ln_lb`, `samples`, `unstable`) — somebody standing on the platform for part of a minute moves nothing. A minute with fewer than 10 stable readings (`scale.min_samples`) records no mass, and the card says so.
+- **The indicator's unit is set in `config.yaml`** (`scale.unit`, `kg` — what the indicator was set to on 2026-12-21): the scale's answers carry no unit, so the service cannot tell if someone switches it with the indicator's unit key. The card's top line says which unit it assumes.
+- The scale is found by its answers, not by its USB socket: the service asks each Prolific USB-serial adapter for a weight and keeps the one that answers like the scale. It only ever sends the weight request — never zero, tare or unit commands.
 
 **Turbo pumps — Leybold TURBOVAC**
 
@@ -210,6 +222,7 @@ Common things and what they mean:
 - **A turbo pump shows `⚠ NOT CONNECTED`** — the card says why. `pump serial … is not on USB` means that pump's 24 V supply is off or its USB cable is out (`lsusb -d 25e9:0bb8` on the Pi prints one line per pump that is on USB); `found instead: serial …` means a TURBOVAC is there but it is not the one `config.yaml` names. A pump that was being held on or off goes back to its stand by itself when this happens — unless it keeps its command without the Pi (both turbos do).
 - **`on` / `off` do nothing and the card says the pump does not report the bus in control** — that pump's TURBOLAB Core RS 485 lead is plugged in; the Core is in charge of it.
 - **`… refused — turbo control is disabled`** — press `enable control` at the top of the turbo card first (it comes up disabled after every service start).
+- **The scale card says `⚠ NOT CONNECTED — … does not answer`** — the indicator is switched off (it may switch itself off after a few idle minutes; turn its auto-off off in its setup menu) or its RS-232 cable is out. `no USB-serial adapter (067b:23a3) is plugged in` means the USB cable is out (`lsusb -d 067b:` on the Pi). Readings come back by themselves within seconds of the scale answering again.
 
 ## System overview
 
@@ -221,6 +234,7 @@ Common things and what they mean:
                     │   · PlcDriver  (poll + command)         │
   NGE103 ──USB-TMC──►   · NgeDriver  (heater supply)          │
   Turbo pumps ──USB─►   · TurbovacDriver  (read, on / off)    │
+  Dewar scale ─RS232►   · ScaleDriver  (LN₂ dewar mass)       │
                     │   · LabJackT7Controller                 │
                     │   · GradientController, AutoValve, …    │
                     │   · StateStore  →  xsphere/state/snapshot │
@@ -324,6 +338,9 @@ All sensor/status payloads are JSON.  Full schema and payload shapes:
 | `xsphere/status/turbo_control` | Python→broker | the lock on the turbo buttons: `{"enabled","since_utc","refused","last_refused","control_allowed"}` (retained) |
 | `xsphere/commands/turbo/{ghs\|outer}/mode` | Dashboard→Python | `{"mode": "on"\|"off"\|"local"}` — hold the pump running / stopped, or release it (only with `turbovac.allow_control`, and only while turbo control is enabled) |
 | `xsphere/commands/turbo_control/enable` | Dashboard→Python | `{"enabled": true\|false}` — open / shut that lock (shut at every service start) |
+| `xsphere/sensors/scale/ln_dewar` | Python→broker | once a minute: `{"gross_kg","gross_lb","tare_kg","tare_lb","ln_kg","ln_lb","samples","unstable","window_end_utc"}` — gross = median of the minute's stable readings (absent if fewer than `scale.min_samples`), ln = gross − tare (absent until a tare is set) |
+| `xsphere/status/scale/ln_dewar` | Python→broker | every second: `{"connected","port","error","unit","stable","reading","reading_kg","reading_lb","motion","tare_kg","tare_lb","tare_value","tare_unit","tare_set_utc","last_tare","last_minute",…}` (retained; not stored) |
+| `xsphere/commands/scale/ln_dewar/tare` | Dashboard / DAQ→Python | `{"value": <number ≥ 0>, "unit": "kg"\|"lb"}` — the dewar's tare, as printed on it |
 | `xsphere/status/pid/{zone}` | PLC driver→broker | `{"setpoint_k","pv_k","output_pct","kp","ki","kd"}` (retained) |
 | `xsphere/status/valve/{vessel}` | Python→broker | `{"state","desired","auto_open","auto_close"}` (retained) |
 | `xsphere/status/pneumatic/{name}` | Python→broker | `{"state","desired","relay"}` — valve open / commanded open / relay energised (retained) |

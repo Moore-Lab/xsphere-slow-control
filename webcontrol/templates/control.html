@@ -29,7 +29,7 @@
   .num { font-variant-numeric:tabular-nums; }
   .cur { color:var(--mut); font-size:.82rem; }
   .cur.stale { color:var(--warn); } .cur.invalid { color:var(--mut); opacity:.6; }
-  input[type=number],input[type=text],textarea {
+  input[type=number],input[type=text],textarea,select {
     background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:.26rem .4rem; font:inherit; }
   input[type=number] { width:6rem; text-align:right; }
   textarea { width:100%; min-height:5rem; resize:vertical; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.82rem; }
@@ -56,6 +56,13 @@
   .rf input[type=text] { width:11rem; }
   .rl { padding:.2rem 0 .1rem; }
   .aud { font-size:.8rem; gap:.45rem; align-items:baseline; margin:.1rem 0; }
+  /* LN₂ dewar scale: measured / tare / LN₂ in kg and lb */
+  table.sct { border-collapse:collapse; margin:.1rem 0 .2rem; }
+  table.sct th { color:var(--mut); font-weight:500; font-size:.8rem; text-align:right; padding:0 .2rem 0 1.4rem; }
+  table.sct td { padding:.08rem .2rem; font-variant-numeric:tabular-nums; }
+  table.sct td.v { text-align:right; padding-left:1.4rem; font-size:1.02rem; }
+  table.sct tr.ln td { font-weight:700; color:var(--fg); }
+  table.sct td.k { color:var(--mut); font-size:.84rem; }
 </style>
 </head>
 <body>
@@ -141,6 +148,41 @@
     <h2>Solenoid valves — LN₂ manifold <span class="pill warn aitag" data-g="ln2" hidden>AI armed</span></h2>
     <div id="valves"></div>
     <small class="hint">“actual” is the energised state read back from the PLC; “desired” is the last command sent. Auto-open / auto-close arm the PLC ladder’s autofill enables for that vessel.</small>
+  </section>
+
+  <!-- LN₂ supply dewar on its scale -->
+  <section class="card">
+    <h2>LN₂ dewar — scale</h2>
+    <div class="blk">
+      <div class="row"><span class="title" id="sc-state">…</span></div>
+      <div class="row"><span id="sc-live" class="cur"></span></div>
+    </div>
+    <div class="blk">
+      <table class="sct">
+        <tr><th></th><th>kg</th><th>lb</th></tr>
+        <tr><td class="k">measured (1-min median)</td><td class="v" id="sc-g-kg">–</td><td class="v" id="sc-g-lb">–</td></tr>
+        <tr><td class="k">tare (dewar)</td><td class="v" id="sc-t-kg">–</td><td class="v" id="sc-t-lb">–</td></tr>
+        <tr class="ln"><td>LN₂</td><td class="v" id="sc-ln-kg">–</td><td class="v" id="sc-ln-lb">–</td></tr>
+      </table>
+      <div class="row"><span id="sc-min" class="cur"></span></div>
+    </div>
+    <div class="blk">
+      <div class="row"><span class="lbl">dewar tare</span>
+        <input type="number" id="sc-tare" step="0.1" min="0" placeholder="as printed">
+        <select id="sc-unit" title="the unit printed on the dewar"><option value="lb">lb</option><option value="kg">kg</option></select>
+        <button class="act" onclick="scaleSetTare()">set tare</button></div>
+      <div class="row"><span id="sc-tare-cur" class="cur"></span></div>
+      <div class="row"><span id="sc-tare-msg" class="cur"></span></div>
+    </div>
+    <small class="hint"><b>New dewar:</b> zero the scale at its indicator with nothing on it, roll the dewar on, then type the
+      tare printed on the dewar here — in whichever unit it is printed in — and press <b>set tare</b>. LN₂ = measured − tare,
+      shown in both units. The tare stays until the next one is set (through restarts too), and can also be set through the
+      web panel’s <code>/api/cmd</code>: <code>xsphere/commands/scale/ln_dewar/tare</code> <code>{"value": 117.5, "unit": "kg"}</code>.
+      The scale is asked for a weight once a second; once a minute the <b>median</b> of that minute’s stable readings is
+      recorded in the database with the tare and the LN₂ mass, so stepping on the platform for part of a minute changes
+      nothing. A minute with too few stable readings records no mass. <b>The indicator’s unit is fixed in
+      <code>config.yaml</code></b> (<code>scale.unit</code>), because its readings carry none — the line above says which;
+      don’t switch it with the indicator’s unit key without changing that too.</small>
   </section>
 
   <!-- Pneumatic valves -->
@@ -274,6 +316,82 @@ function ngeDefaults(){                       // voltage + current limit only; o
   });
 }
 function ngeAllOff(){ NGE.forEach(([ch])=>ctl("nge_ch"+ch+"_output", false)); }
+
+// ---- LN₂ dewar scale --------------------------------------------------------
+const SCALE_STATUS = "xsphere/status/scale/ln_dewar";
+const SCALE_TARE = "xsphere/commands/scale/ln_dewar/tare";
+let SC_SENT = null;                           // {text, t}: this page's last set, shown until the service answers
+let SC_UNIT_SET = false;                      // the unit selector follows the tare in force until touched
+function scaleRaw(){ const r = RAW[SCALE_STATUS]; return (r && r.payload) || {}; }
+// The tare goes with its unit — kg or lb, as printed on the dewar.  An empty or
+// unreadable field sends nothing.  The topic comes from the registry (the same
+// control the DAQ finds there); straight to the topic if the registry lacks it.
+function scaleSetTare(){
+  const e = $("sc-tare"), v = parseFloat(e.value), u = $("sc-unit").value;
+  if (isNaN(v) || v < 0){ SC_SENT = {text: "type the tare printed on the dewar first", t: Date.now(), bad: true}; return; }
+  const sid = u === "kg" ? "scale_tare_kg" : "scale_tare_lb", st = S(sid);
+  if (st && st.control) ctl(sid, v); else cmd(SCALE_TARE, {value: v, unit: u});
+  SC_SENT = {text: "sent " + v + " " + u + " …", t: Date.now()};
+  e.value = "";
+}
+function scaleUpdate(st){
+  const raw = scaleRaw(), con = st.scale_connected;
+  const known = !!con && con.value!==null && con.freshness!=="invalid";
+  const up = known && con.value===true;
+  const w = (v, d) => (v===null || v===undefined || isNaN(v)) ? "–" : Number(v).toFixed(d);
+  const el = $("sc-state");
+  if (!known){ el.textContent = "no data — is the scale enabled in config.yaml?"; el.style.color = "var(--mut)"; }
+  else if (up){ el.textContent = "connected — the indicator reports " + (raw.unit || "?") + (raw.port ? " · " + raw.port : "");
+    el.style.color = con.freshness==="stale" ? "var(--warn)" : "var(--ok)"; }
+  else { el.textContent = "⚠ NOT CONNECTED" + (raw.error ? " — " + raw.error : ""); el.style.color = "var(--bad)"; }
+
+  // The live line: one reading, not the median.
+  let live = "";
+  if (up){
+    if (raw.reading!==null && raw.reading!==undefined){
+      live = "live: " + w(raw.reading_kg,2) + " kg · " + w(raw.reading_lb,1) + " lb";
+      if (raw.tare_kg!=null) live += " → LN₂ " + w(raw.reading_kg - raw.tare_kg,2) + " kg · " + w(raw.reading_lb - raw.tare_lb,1) + " lb";
+    } else live = raw.motion ? "live: in motion — no reading" : "live: no stable reading"
+      + (raw.status_byte!=null ? " (status 0x" + Number(raw.status_byte).toString(16) + ")" : "");
+    if (raw.note) live += " · ⚠ " + raw.note;
+  }
+  $("sc-live").textContent = live;
+
+  // measured / tare / LN₂, each in both units, from the registry
+  const cell = (id, sid, d) => {
+    const s = st[sid], e = $(id), ok = !!s && s.value!==null && s.freshness!=="invalid";
+    e.textContent = ok ? w(s.value, d) : "–";
+    e.style.color = !ok ? "var(--mut)" : s.freshness==="stale" ? "var(--warn)" : "";
+  };
+  cell("sc-g-kg","scale_gross_kg",2); cell("sc-g-lb","scale_gross_lb",1);
+  cell("sc-t-kg","scale_tare_kg",2);  cell("sc-t-lb","scale_tare_lb",1);
+  cell("sc-ln-kg","scale_ln_kg",2);   cell("sc-ln-lb","scale_ln_lb",1);
+
+  const lm = raw.last_minute, bits = [];
+  if (lm){
+    const end = lm.window_end_utc ? hhmm(lm.window_end_utc) : "?";
+    bits.push(lm.gross_kg!=null
+      ? "minute to " + end + ": median of " + lm.samples + " stable reading" + (lm.samples===1 ? "" : "s")
+        + (lm.unstable ? ", " + lm.unstable + " in motion" : "") + " — recorded"
+      : "minute to " + end + ": only " + lm.samples + " stable reading" + (lm.samples===1 ? "" : "s")
+        + " (" + (raw.min_samples ?? "?") + " needed) — no mass recorded");
+  }
+  if (up) bits.push("this minute so far: " + raw.window_samples + " stable" + (raw.window_unstable ? ", " + raw.window_unstable + " in motion" : ""));
+  $("sc-min").textContent = bits.join(" · ");
+
+  $("sc-tare-cur").textContent = raw.tare_value!=null
+    ? "tare in force: " + raw.tare_value + " " + raw.tare_unit + (raw.tare_set_utc ? ", set " + when(raw.tare_set_utc) : "")
+    : (known ? "no tare set yet — LN₂ is not worked out until one is" : "");
+  if (!SC_UNIT_SET && raw.tare_unit){ $("sc-unit").value = raw.tare_unit; SC_UNIT_SET = true; }
+
+  // what became of the last set: this page's own for a few seconds, then the service's answer
+  const me = $("sc-tare-msg"), lt = raw.last_tare;
+  if (SC_SENT && Date.now() - SC_SENT.t < 4000){ me.textContent = SC_SENT.text; me.style.color = SC_SENT.bad ? "var(--bad)" : ""; }
+  else if (lt){ me.textContent = (lt.ok ? "✓ " : "⚠ refused: ") + lt.text + (lt.utc ? " (" + hhmm(lt.utc) + ")" : "");
+    me.style.color = lt.ok ? "var(--ok)" : "var(--bad)"; }
+  else me.textContent = "";
+}
+$("sc-unit") && $("sc-unit").addEventListener("change", ()=>{ SC_UNIT_SET = true; });
 
 // ---- static structure: valves & PID (built once) ---------------------------
 const VESSELS = [["cryostat","XV3 — cryostat LN₂ vessel"],["primary_xe","XV2 — primary Xe bottle"],["ballast","XV1 — ballast bottle"]];
@@ -899,6 +1017,7 @@ function update(d){
   // AI control card — fenced off so a surprise in its status can never stop
   // the rest of the page from updating.
   try { aiUpdate(d, st); } catch(e){ console.error("AI control card:", e); }
+  try { scaleUpdate(st); } catch(e){ console.error("scale card:", e); }
 
   // valves — LN₂ manifold and pneumatic share the actual / desired / open / close part
   [...VESSELS.map(([v])=>"valve_"+v), ...PNEUMATIC.map(([sid])=>sid)].forEach(sid=>{

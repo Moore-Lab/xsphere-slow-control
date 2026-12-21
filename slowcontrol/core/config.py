@@ -220,6 +220,33 @@ class LevelProbeConfig:
 
 
 @dataclass
+class ScaleConfig:
+    """Platform scale under the LN₂ supply dewar (Global Industrial indicator,
+    RS-232 through a PL2303 USB cable).  See slowcontrol/drivers/scale.py."""
+    enabled: bool = False
+    # "auto": ask each USB-serial adapter whose chip is `usb_id` for a weight
+    # and take the one that answers like the scale.  Or a device path.
+    port: str = "auto"
+    usb_id: str = "067b:23a3"       # Prolific PL2303, the scale's USB-serial cable
+    baud_rate: int = 9600
+    # The unit the indicator is set to.  Its frames carry none, so this is how
+    # the numbers are known to be kg or lb: "kg" or "lb".
+    unit: str = "kg"
+    # Names the MQTT topics: xsphere/{sensors,status,commands}/scale/<name>.
+    name: str = "ln_dewar"
+    poll_interval_s: float = 1.0    # one request a second
+    timeout_s: float = 0.5          # the indicator answers in ~0.2 s
+    identify_s: float = 5.0         # an adapter silent this long is not (or not yet) the scale
+    stale_s: float = 10.0           # no answer this long ⇒ not connected
+    # The DB gets one point per window: the median of its stable readings,
+    # and only if there were at least min_samples of them.
+    window_s: float = 60.0
+    min_samples: int = 10
+    # A tare above this is refused as a typo (kg, whichever unit it is entered in).
+    max_tare_kg: float = 1000.0
+
+
+@dataclass
 class VesselAutofillConfig:
     level_high: float = 2.5         # close valve above this (0-10 scale)
     level_low: float = 0.5          # open valve below this (0-10 scale)
@@ -265,6 +292,7 @@ class ServiceConfig:
     nge: NgeConfig = field(default_factory=NgeConfig)
     turbovac: TurbovacConfig = field(default_factory=TurbovacConfig)
     level_probe: LevelProbeConfig = field(default_factory=LevelProbeConfig)
+    scale: ScaleConfig = field(default_factory=ScaleConfig)
     autovalve: AutovalveConfig = field(default_factory=AutovalveConfig)
     gradient: GradientConfig = field(default_factory=GradientConfig)
     # Raw `labjack:` block from the YAML, passed through to the LabJack T7
@@ -407,6 +435,25 @@ def load(path: str = "config.yaml") -> ServiceConfig:
             pwm_max=int(lp.get("pwm_max", cfg.level_probe.pwm_max)),
             v_ref=float(lp.get("v_ref", cfg.level_probe.v_ref)),
             stale_s=float(lp.get("stale_s", cfg.level_probe.stale_s)),
+        )
+
+    if "scale" in raw:
+        sc = raw["scale"] or {}
+        d = cfg.scale
+        cfg.scale = ScaleConfig(
+            enabled=bool(sc.get("enabled", d.enabled)),
+            port=str(sc.get("port", d.port)),
+            usb_id=str(sc.get("usb_id", d.usb_id)),
+            baud_rate=int(sc.get("baud_rate", d.baud_rate)),
+            unit=str(sc.get("unit", d.unit)),
+            name=str(sc.get("name", d.name)),
+            poll_interval_s=float(sc.get("poll_interval_s", d.poll_interval_s)),
+            timeout_s=float(sc.get("timeout_s", d.timeout_s)),
+            identify_s=float(sc.get("identify_s", d.identify_s)),
+            stale_s=float(sc.get("stale_s", d.stale_s)),
+            window_s=float(sc.get("window_s", d.window_s)),
+            min_samples=int(sc.get("min_samples", d.min_samples)),
+            max_tare_kg=float(sc.get("max_tare_kg", d.max_tare_kg)),
         )
 
     if "autovalve" in raw:
