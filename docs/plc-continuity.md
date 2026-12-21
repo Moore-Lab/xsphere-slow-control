@@ -158,6 +158,12 @@ XV3 auto-open-on-low contact with NOT C1991, so a frozen "low" cannot hold the
 valve open; while C1991, close XV3 once it has been open DF493 s.  Filling is
 left to W5 — keep DS4494 ≥ 1, or nothing fills while the Pi is away.
 
+Seen in the 2026-12-06 data, separate from the Pi: the close-on-full rungs
+compare DF333 with 2.3 V, but the probe read about 2.15 V when the cryostat was
+truly full (≈0.8 V empty).  So with auto-close on, XV3 never closes on level —
+"fill when low, stop when full" needs that limit lowered (≈2.0 V?) or read from
+a register the Pi writes.
+
 **W5 — RTD4 backstop fill of the cryostat (XV3).**  Enabled when DS4494 = 2, or
 DS4494 = 1 and C1991; and only with sane settings (DF491 > DF492, DF493 > 0)
 and a sane RTD4 (−200 °C < DF1 < 50 °C).
