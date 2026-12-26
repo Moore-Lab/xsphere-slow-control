@@ -15,8 +15,10 @@ quiet several times a day:
 - Gaps of 9-36 s have come several times per 15 min since at least 10-22.
 
 **Why it matters.** After 60 s without the levels, `interlocks.py` raises
-`level_stale/ballast` and `level_stale/primary_xe`, and aicontrol disarms the
-AI heaters. On 10-28 that happened at 16:49, 18:58 and 19:41. The AI's LN2 loop
+`level_stale/ballast` and `level_stale/primary_xe`. Until 2026-10-30, aicontrol
+then disarmed the AI heaters at once, as on 10-28 at 16:49, 18:58 and 19:41.
+Since then it holds their writes first. It disarms them only if the rule
+outlasts a grace, 120 s by default: about 3 min into a gap. The AI's LN2 loop
 also stops on a stale Setra #4. The DAQ's LN2 thermostat (xsphere-daq
 `runs/tree_thermo.py`) stops on every heater disarm.
 
@@ -44,17 +46,19 @@ also stops on a stale Setra #4. The DAQ's LN2 thermostat (xsphere-daq
   - a busy-wait on an ADS1115 that stops answering on I2C, which never ends.
   Switching noise can start either one.
 
-**Software side (branches, not deployed).**
-- `gas-handling-system` `claude/esp32-link-watchdog`:
+**Software side.**
+- **Firmware, not flashed as of 2026-12-26:** `gas-handling-system`
+  `claude/esp32-link-watchdog`
+  ([pull request 2](https://github.com/Moore-Lab/gas-handling-system/pull/2)):
   - the status message says why the board last rebooted, and counts Wi-Fi
     drops and reconnects;
   - reconnects without blocking, with a watchdog;
   - restarts after 60 s with no link.
-- `xsphere-slow-control` `claude/level-stale-grace`, on top of
-  `claude/ai-control-api`:
-  - an optional grace before a level_stale-only interlock disarms the AI
-    heaters;
-  - the default, 0 s, keeps today's behaviour.
+- **aicontrol, live on the Pi since 2026-10-30:** the level-stale grace, from
+  `claude/heater-arm-esp32-grace`. An interlock that is not ok only because of
+  the two `level_stale` rules above holds the AI's heater writes. The heaters
+  disarm if it outlasts `XSPHERE_AICONTROL_LEVEL_STALE_GRACE_S` (120 s by
+  default).
 
 ---
 
